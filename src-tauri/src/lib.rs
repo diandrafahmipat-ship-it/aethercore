@@ -74,6 +74,7 @@ pub fn run() {
             commands::start_tunnel,
             commands::stop_tunnel,
             commands::check_server_ports,
+            commands::suggest_free_ports,
             commands::list_installed_addons,
             commands::list_staged_operations,
             commands::discard_staged_operation,

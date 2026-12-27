@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
@@ -44,12 +44,16 @@ use crate::infrastructure::crossplay::installer::{install_crossplay_suite, insta
 use crate::infrastructure::networking::playit::{
     ensure_playit_binary, start_playit_agent, PlayitHandle,
 };
-use crate::infrastructure::networking::port_check::{check_ports_and_latency, PortCheckReport};
+use crate::infrastructure::networking::port_check::{
+    check_ports_and_latency, find_free_tcp_port, find_free_udp_port, is_tcp_port_free,
+    is_udp_port_free, suggest_conflict_free_ports, PortCheckReport, SuggestedPorts,
+};
 use crate::infrastructure::networking::upnp::{map_upnp_ports, unmap_upnp_ports};
 use crate::infrastructure::process::anti_sleep::AntiSleepController;
 use crate::infrastructure::process::jvm_flags::build_jvm_flags;
 use crate::infrastructure::process::jvm_provisioner::{
-    detect_java_runtimes, probe_java_binary, provision_temurin_jdk,
+    detect_java_runtimes, probe_java_binary, provision_temurin_jdk, required_java_major,
+    select_best_java,
 };
 use crate::infrastructure::process::runner::{
     spawn_jvm_server, ConsoleLogStore, RunnerObserver, RunningServerHandle,
@@ -64,6 +68,9 @@ use crate::infrastructure::providers::modrinth::{
 };
 use crate::infrastructure::storage::sqlite_repo::SqliteRepository;
 use crate::infrastructure::telemetry::hardware::HardwareMonitor;
+use crate::infrastructure::telemetry::log_parser::{
+    extract_required_java_from_log, is_deterministic_startup_error,
+};
 
 const CORE_CROSSPLAY_PREFIXES: &[&str] = &[
     "geyser",
@@ -73,6 +80,7 @@ const CORE_CROSSPLAY_PREFIXES: &[&str] = &[
     "viarewind",
     "skinsrestorer",
     "chunky",
+    "authme",
 ];
 
 /// Central application orchestrator uniting all repositories, process runners, tunnels, backups, and telemetry.
@@ -88,7 +96,7 @@ pub struct AppService {
 
     running: RwLock<HashMap<String, Arc<RunningServerHandle>>>,
     tunnels: RwLock<HashMap<String, Arc<PlayitHandle>>>,
-    tunnel_snapshots: RwLock<HashMap<String, TunnelStatus>>,
+    tunnel_snapshots: Arc<RwLock<HashMap<String, TunnelStatus>>>,
     watchdog_restarts: Mutex<HashMap<String, u32>>,
     last_backup_at: Mutex<HashMap<String, Instant>>,
     last_scheduled_restart_day: Mutex<HashMap<String, String>>,
@@ -158,7 +166,7 @@ impl AppService {
             events,
             running: RwLock::new(HashMap::new()),
             tunnels: RwLock::new(HashMap::new()),
-            tunnel_snapshots: RwLock::new(HashMap::new()),
+            tunnel_snapshots: Arc::new(RwLock::new(HashMap::new())),
             watchdog_restarts: Mutex::new(HashMap::new()),
             last_backup_at: Mutex::new(HashMap::new()),
             last_scheduled_restart_day: Mutex::new(HashMap::new()),
@@ -405,6 +413,56 @@ impl AppService {
 
         if !server.reliability.watchdog_enabled {
             return;
+        }
+
+        // Prevent pointless 5x crash loops on deterministic startup errors (Java mismatch, invalid VM flags, port collision)
+        if let Some(reason) = &fatal_reason {
+            if is_deterministic_startup_error(reason) {
+                let attempt = {
+                    let mut map = self.watchdog_restarts.lock().await;
+                    let count = map.entry(server_id.to_string()).or_insert(0);
+                    *count += 1;
+                    *count
+                };
+
+                if attempt == 1 {
+                    if let Some(req_java) = extract_required_java_from_log(reason) {
+                        if matches!(req_java, 17 | 21 | 22 | 25) {
+                            let msg = format!(
+                                "[AetherCore Auto-Fix] Server membutuhkan Java {req_java}+ — mengunduh Eclipse Temurin JDK {req_java} secara otomatis dan mencoba start ulang..."
+                            );
+                            let line = self.logs.push(server_id, LogLevel::System, msg).await;
+                            self.events.emit_console_log(line);
+
+                            if let Ok(info) = self.provision_java(req_java).await {
+                                let mut fixed = server.clone();
+                                fixed.java_path = Some(info.path);
+                                let _ = self.repo.upsert_server(&fixed);
+                                if let Err(e) = self.start_server(server_id).await {
+                                    let err_line = self
+                                        .logs
+                                        .push(
+                                            server_id,
+                                            LogLevel::Error,
+                                            format!("[AetherCore Auto-Fix] Gagal start ulang setelah install JDK {req_java}: {e}"),
+                                        )
+                                        .await;
+                                    self.events.emit_console_log(err_line);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                let msg = format!(
+                    "[AetherCore Watchdog] Error startup terdeteksi ({reason}). Auto-restart dihentikan agar tidak mengulang crash. Lihat laporan: {}",
+                    report_path.display()
+                );
+                let line = self.logs.push(server_id, LogLevel::Error, msg).await;
+                self.events.emit_console_log(line);
+                return;
+            }
         }
 
         let attempt = {
@@ -852,16 +910,28 @@ impl AppService {
         });
 
         let now = Utc::now();
-        let mut net = crate::domain::server::NetworkConfig {
+        let reserved_tcp: HashSet<u16> = existing.iter().map(|s| s.network.java_port).collect();
+        let reserved_udp: HashSet<u16> = existing
+            .iter()
+            .map(|s| s.crossplay.bedrock_port)
+            .collect();
+        let safe_ports = suggest_conflict_free_ports(
+            req.java_port,
+            req.crossplay.bedrock_port,
+            &reserved_tcp,
+            &reserved_udp,
+        );
+
+        let mut crossplay_cfg = req.crossplay;
+        crossplay_cfg.bedrock_port = safe_ports.bedrock_port;
+
+        let net = crate::domain::server::NetworkConfig {
             mode: req.network_mode,
-            java_port: req.java_port,
-            bedrock_port: req.crossplay.bedrock_port,
+            java_port: safe_ports.java_port,
+            bedrock_port: safe_ports.bedrock_port,
             upnp_enabled: req.network_mode == NetworkMode::DirectUpnp,
             ..Default::default()
         };
-        if req.crossplay.enabled {
-            net.bedrock_port = req.crossplay.bedrock_port;
-        }
 
         let instance = ServerInstance {
             id: server_id.clone(),
@@ -882,7 +952,7 @@ impl AppService {
             difficulty: "normal".to_string(),
             gamemode: "survival".to_string(),
             whitelist_enabled: false,
-            crossplay: req.crossplay,
+            crossplay: crossplay_cfg,
             performance: req.performance,
             network: net,
             reliability: Default::default(),
@@ -950,15 +1020,27 @@ impl AppService {
             .await
             .map_err(|e| DomainError::Internal(format!("Duplicate join error: {e}")))??;
 
+        let reserved_tcp: HashSet<u16> = existing.iter().map(|s| s.network.java_port).collect();
+        let reserved_udp: HashSet<u16> = existing
+            .iter()
+            .map(|s| s.crossplay.bedrock_port)
+            .collect();
+        let free_ports = suggest_conflict_free_ports(
+            source.network.java_port.saturating_add(1),
+            source.crossplay.bedrock_port.saturating_add(1),
+            &reserved_tcp,
+            &reserved_udp,
+        );
+
         let now = Utc::now();
         let mut clone = source;
         clone.id = Uuid::new_v4().to_string();
         clone.name = new_name.trim().to_string();
         clone.slug = slug;
         clone.server_dir = dst_dir.to_string_lossy().into_owned();
-        clone.network.java_port = clone.network.java_port.saturating_add(1);
-        clone.network.bedrock_port = clone.network.bedrock_port.saturating_add(1);
-        clone.crossplay.bedrock_port = clone.network.bedrock_port;
+        clone.network.java_port = free_ports.java_port;
+        clone.network.bedrock_port = free_ports.bedrock_port;
+        clone.crossplay.bedrock_port = free_ports.bedrock_port;
         clone.created_at = now;
         clone.updated_at = now;
 
@@ -1025,7 +1107,7 @@ impl AppService {
             return Err(DomainError::Conflict("Server is already running".into()));
         }
 
-        let server = self.require_server(server_id)?;
+        let mut server = self.require_server(server_id)?;
 
         // 1. Apply any pending staged mod/plugin operations atomically before JVM boots
         let applied = apply_all_staged_operations(self.repo.as_ref(), &server)?;
@@ -1045,22 +1127,97 @@ impl AppService {
             self.events.emit_console_log(line);
         }
 
-        // 2. Resolve or auto-provision Eclipse Temurin JDK 21
+        // 2. Pre-Flight Live OS Port Guard: detect external Minecraft/process conflicts before JVM boots!
+        let mut ports_reassigned = false;
+        let all_servers = self.repo.list_servers().unwrap_or_default();
+        let other_tcp: HashSet<u16> = all_servers
+            .iter()
+            .filter(|s| s.id != server.id)
+            .map(|s| s.network.java_port)
+            .collect();
+        let other_udp: HashSet<u16> = all_servers
+            .iter()
+            .filter(|s| s.id != server.id)
+            .map(|s| s.crossplay.bedrock_port)
+            .collect();
+
+        if !is_tcp_port_free(server.network.java_port) {
+            let old_port = server.network.java_port;
+            if let Some(new_port) = find_free_tcp_port(old_port.saturating_add(1), &other_tcp) {
+                server.network.java_port = new_port;
+                ports_reassigned = true;
+                let line = self
+                    .logs
+                    .push(
+                        server_id,
+                        LogLevel::Warn,
+                        format!(
+                            "[AetherCore Port Guard] TCP port {old_port} sedang dipakai server/aplikasi lain — otomatis dipindah ke port bebas {new_port}!"
+                        ),
+                    )
+                    .await;
+                self.events.emit_console_log(line);
+            } else {
+                return Err(DomainError::Conflict(format!(
+                    "TCP port {old_port} is already in use and no fallback port could be allocated"
+                )));
+            }
+        }
+
+        if server.crossplay.enabled
+            && server.crossplay.install_geyser
+            && !is_udp_port_free(server.crossplay.bedrock_port)
+        {
+            let old_port = server.crossplay.bedrock_port;
+            if let Some(new_port) = find_free_udp_port(old_port.saturating_add(1), &other_udp) {
+                server.crossplay.bedrock_port = new_port;
+                server.network.bedrock_port = new_port;
+                ports_reassigned = true;
+                let line = self
+                    .logs
+                    .push(
+                        server_id,
+                        LogLevel::Warn,
+                        format!(
+                            "[AetherCore Port Guard] Bedrock UDP port {old_port} sedang dipakai proses lain — otomatis dipindah ke port bebas {new_port}!"
+                        ),
+                    )
+                    .await;
+                self.events.emit_console_log(line);
+            }
+        }
+
+        if ports_reassigned {
+            server.updated_at = Utc::now();
+            self.repo.upsert_server(&server)?;
+        }
+
+        // 3. Resolve or auto-provision the exact Eclipse Temurin JDK required by this Minecraft version
         let java_info = self.resolve_java_for_server(&server).await?;
 
-        // 3. Sync configs + generate optimized JVM flags
+        // 4. Sync configs + generate Java-version-safe optimized JVM flags
         let telemetry = self.get_host_telemetry();
         sync_all_server_configs(&server, telemetry.cpu_cores)?;
         let (_rec, safe_max_mb) = self.hardware.recommended_ram_bounds_mb();
         let jvm_args = build_jvm_flags(&server.performance, java_info.major_version, safe_max_mb)?;
 
-        // 4. Acquire OS anti-sleep if enabled
+        // 5. Acquire OS anti-sleep if enabled
         if server.reliability.anti_sleep_enabled {
             self.anti_sleep.acquire();
         }
 
-        // 5. Start networking mode (Playit tunnel or UPnP) automatically
-        let _ = self.start_tunnel_for_server(&server).await;
+        // 6. Start networking mode (Playit tunnel or UPnP) automatically
+        if let Err(e) = self.start_tunnel_for_server(&server).await {
+            let warn = self
+                .logs
+                .push(
+                    server_id,
+                    LogLevel::Warn,
+                    format!("[AetherCore Tunnel] Gagal menyalakan tunnel otomatis: {e}"),
+                )
+                .await;
+            self.events.emit_console_log(warn);
+        }
 
         let boot_line = self
             .logs
@@ -1068,10 +1225,12 @@ impl AppService {
                 server_id,
                 LogLevel::System,
                 format!(
-                    "[AetherCore] Booting {} ({} {}) with Java {} [{}]...",
+                    "[AetherCore] Booting {} ({} {}) on TCP :{} / UDP :{} with Java {} [{}]...",
                     server.name,
                     server.engine.as_str(),
                     server.minecraft_version,
+                    server.network.java_port,
+                    server.crossplay.bedrock_port,
                     java_info.major_version,
                     jvm_args.join(" ")
                 ),
@@ -1110,26 +1269,51 @@ impl AppService {
     }
 
     async fn resolve_java_for_server(&self, server: &ServerInstance) -> DomainResult<JavaRuntimeInfo> {
+        let required_major = required_java_major(&server.minecraft_version);
+
         if let Some(custom_path) = &server.java_path {
             if let Some(info) = probe_java_binary(Path::new(custom_path), false) {
-                return Ok(info);
+                if info.major_version >= required_major {
+                    return Ok(info);
+                }
+                let warn = self
+                    .logs
+                    .push(
+                        &server.id,
+                        LogLevel::Warn,
+                        format!(
+                            "[AetherCore] Java kustom ({}) adalah Java {}, sedangkan Minecraft {} wajib Java {}+ — otomatis memilih Java {}+...",
+                            custom_path,
+                            info.major_version,
+                            server.minecraft_version,
+                            required_major,
+                            required_major
+                        ),
+                    )
+                    .await;
+                self.events.emit_console_log(warn);
             }
         }
+
         let detected = self.detect_java();
-        if let Some(best) = detected.into_iter().find(|j| j.major_version >= 21) {
+        if let Some(best) = select_best_java(&detected, required_major) {
             return Ok(best);
         }
-        // Automatically download Eclipse Temurin JDK 21 if no Java 21+ is found!
+
+        // Automatically download matching Eclipse Temurin LTS JDK (e.g. JDK 25 for MC 26.1+, JDK 21 for 1.20.5-1.21.x)
         let line = self
             .logs
             .push(
                 &server.id,
                 LogLevel::System,
-                "[AetherCore] No Java 21+ runtime detected — provisioning Eclipse Temurin JDK 21 automatically...".into(),
+                format!(
+                    "[AetherCore] Minecraft {} membutuhkan Java {}+ — mengunduh Eclipse Temurin JDK {} secara otomatis...",
+                    server.minecraft_version, required_major, required_major
+                ),
             )
             .await;
         self.events.emit_console_log(line);
-        self.provision_java(21).await
+        self.provision_java(required_major).await
     }
 
     pub async fn stop_server(&self, server_id: &str) -> DomainResult<()> {
@@ -1331,16 +1515,58 @@ impl AppService {
                     .join("playit.toml");
 
                 let events_c = Arc::clone(&self.events);
+                let snapshots_c = Arc::clone(&self.tunnel_snapshots);
+                let repo_c = Arc::clone(&self.repo);
                 let sid_c = server.id.clone();
+                let sid_cb = server.id.clone();
                 let handle = start_playit_agent(
                     server.id.clone(),
+                    self.http.clone(),
                     &bin,
                     &secret_path,
+                    server.network.java_port,
+                    server.crossplay.bedrock_port,
                     server.network.playit_java_address.clone(),
                     server.network.playit_bedrock_address.clone(),
                     server.network.playit_bedrock_port,
                     move |status| {
-                        events_c.emit_tunnel_status(status);
+                        events_c.emit_tunnel_status(status.clone());
+                        let snaps = Arc::clone(&snapshots_c);
+                        let repo = Arc::clone(&repo_c);
+                        let sid = sid_cb.clone();
+                        tokio::spawn(async move {
+                            snaps.write().await.insert(sid.clone(), status.clone());
+                            // Persist newly discovered public Playit.gg endpoints to SQLite cleanly
+                            if status.java_endpoint.is_some() || status.bedrock_host.is_some() {
+                                if let Ok(Some(mut srv)) = repo.get_server(&sid) {
+                                    let mut dirty = false;
+                                    if status.java_endpoint.is_some()
+                                        && srv.network.playit_java_address != status.java_endpoint
+                                    {
+                                        srv.network.playit_java_address =
+                                            status.java_endpoint.clone();
+                                        dirty = true;
+                                    }
+                                    if status.bedrock_host.is_some()
+                                        && srv.network.playit_bedrock_address != status.bedrock_host
+                                    {
+                                        srv.network.playit_bedrock_address =
+                                            status.bedrock_host.clone();
+                                        dirty = true;
+                                    }
+                                    if status.bedrock_port.is_some()
+                                        && srv.network.playit_bedrock_port != status.bedrock_port
+                                    {
+                                        srv.network.playit_bedrock_port = status.bedrock_port;
+                                        dirty = true;
+                                    }
+                                    if dirty {
+                                        srv.updated_at = Utc::now();
+                                        let _ = repo.upsert_server(&srv);
+                                    }
+                                }
+                            }
+                        });
                     },
                 )
                 .await?;
@@ -1456,6 +1682,25 @@ impl AppService {
             endpoint.as_deref(),
         )
         .await)
+    }
+
+    pub fn suggest_free_ports(
+        &self,
+        preferred_java: Option<u16>,
+        preferred_bedrock: Option<u16>,
+    ) -> DomainResult<SuggestedPorts> {
+        let existing = self.repo.list_servers()?;
+        let reserved_tcp: HashSet<u16> = existing.iter().map(|s| s.network.java_port).collect();
+        let reserved_udp: HashSet<u16> = existing
+            .iter()
+            .map(|s| s.crossplay.bedrock_port)
+            .collect();
+        Ok(suggest_conflict_free_ports(
+            preferred_java.unwrap_or(25565),
+            preferred_bedrock.unwrap_or(19132),
+            &reserved_tcp,
+            &reserved_udp,
+        ))
     }
 
     // =========================================================================

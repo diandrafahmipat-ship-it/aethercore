@@ -72,7 +72,7 @@ export function ServerSidebar() {
               AetherCore
             </div>
             <div className="text-[10px] text-[#6B7280] font-mono mt-0.5">
-              STUDIO v1.0.3
+              STUDIO v1.0.4
             </div>
           </div>
         </div>

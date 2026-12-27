@@ -329,6 +329,15 @@ export interface PortCheckReport {
   bedrockPort: number;
   bedrockUdpAvailable: boolean;
   endpointLatencyMs: number | null;
+  lanIp: string | null;
+}
+
+export interface SuggestedPorts {
+  javaPort: number;
+  bedrockPort: number;
+  javaWasBusy: boolean;
+  bedrockWasBusy: boolean;
+  lanIp: string | null;
 }
 
 export interface JavaRuntimeInfo {

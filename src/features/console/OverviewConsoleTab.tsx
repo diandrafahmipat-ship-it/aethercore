@@ -17,7 +17,7 @@ import {
   Terminal as TerminalIcon,
   Wifi,
 } from 'lucide-react';
-import { api, formatIpcError } from '../../services/api';
+import { api, formatIpcError, isTauriRuntime } from '../../services/api';
 import type { LogLevel, ServerSummary } from '../../services/types';
 import { useStudioStore } from '../../stores/useStudioStore';
 import { Button } from '../../components/Button';
@@ -53,6 +53,21 @@ export function OverviewConsoleTab({ server }: OverviewConsoleTabProps) {
   const [historyIdx, setHistoryIdx] = useState(-1);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [chunkyRadius, setChunkyRadius] = useState(3000);
+  const [lanIp, setLanIp] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    api
+      .suggestFreePorts(server.instance.network.javaPort, server.instance.crossplay.bedrockPort)
+      .then((res) => {
+        if (active) setLanIp(res.lanIp);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [server.instance.network.javaPort, server.instance.crossplay.bedrockPort]);
 
   const filteredLogs = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -77,14 +92,21 @@ export function OverviewConsoleTab({ server }: OverviewConsoleTabProps) {
     }
   }, [filteredLogs.length, autoScroll, virtualizer]);
 
+  const publicJavaEndpoint =
+    tunnel?.javaEndpoint ?? server.instance.network.playitJavaAddress ?? null;
+  const hasPublicEndpoint = Boolean(
+    publicJavaEndpoint &&
+      !publicJavaEndpoint.startsWith('localhost') &&
+      !publicJavaEndpoint.startsWith('127.0.0.1'),
+  );
+
+  const localHostDisplay = lanIp ?? 'localhost';
   const javaEndpoint =
-    tunnel?.javaEndpoint ??
-    server.instance.network.playitJavaAddress ??
-    `localhost:${server.instance.network.javaPort}`;
+    publicJavaEndpoint ?? `${localHostDisplay}:${server.instance.network.javaPort}`;
   const bedrockHost =
     tunnel?.bedrockHost ??
     server.instance.network.playitBedrockAddress ??
-    'localhost';
+    localHostDisplay;
   const bedrockPort =
     tunnel?.bedrockPort ??
     server.instance.network.playitBedrockPort ??
@@ -164,21 +186,32 @@ export function OverviewConsoleTab({ server }: OverviewConsoleTabProps) {
       {/* Connection Share Card */}
       <section className="panel p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="space-y-1">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Wifi
-              className={`h-4 w-4 ${tunnel?.active ? 'text-emerald-400' : 'text-zinc-500'}`}
+              className={`h-4 w-4 ${hasPublicEndpoint && tunnel?.active ? 'text-emerald-400' : 'text-amber-400'}`}
             />
             <span className="text-xs font-semibold uppercase tracking-wider text-[#D1D5DB]">
               Connection Share Card
             </span>
             <span
               className={`px-2 py-0.5 rounded text-[10.5px] font-mono ${
-                tunnel?.active
+                hasPublicEndpoint && tunnel?.active
                   ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
-                  : 'bg-[#1B1E25] text-[#9CA3AF] border border-white/[0.07]'
+                  : tunnel?.claimUrl
+                    ? 'bg-amber-500/12 text-amber-300 border border-amber-500/25'
+                    : 'bg-[#1B1E25] text-[#9CA3AF] border border-white/[0.07]'
               }`}
             >
-              {tunnel?.active ? 'Public Tunnel Online' : server.instance.network.mode}
+              {hasPublicEndpoint && tunnel?.active
+                ? 'Public Tunnel Online'
+                : tunnel?.claimUrl
+                  ? 'Perlu Klaim Playit.gg (Akses Publik)'
+                  : lanIp
+                    ? 'Lokal & 1 Wi-Fi (LAN)'
+                    : server.instance.network.mode}
+            </span>
+            <span className="px-2 py-0.5 rounded text-[10.5px] font-mono tabular-nums bg-[#0E1014] text-[#9CA3AF] border border-white/[0.07]">
+              Bind TCP :{server.instance.network.javaPort} · UDP :{server.instance.crossplay.bedrockPort}
             </span>
             {tunnel?.latencyMs !== null && tunnel?.latencyMs !== undefined && (
               <span className="text-[11px] font-mono tabular-nums text-emerald-400">
@@ -187,10 +220,14 @@ export function OverviewConsoleTab({ server }: OverviewConsoleTabProps) {
             )}
           </div>
           <p className="text-xs text-[#9CA3AF]">
-            Share directly with friends — no VPN, Hamachi, or ZeroTier required on mobile or PC.
+            {hasPublicEndpoint
+              ? 'Alamat publik siap dibagikan ke teman lintas wilayah — tanpa VPN/Hamachi di HP maupun PC.'
+              : tunnel?.claimUrl
+                ? `Klik Claim Link di bawah untuk membuat alamat publik Playit.gg (arahkan ke TCP :${server.instance.network.javaPort} & UDP :${server.instance.crossplay.bedrockPort}). Sementara itu, teman 1 Wi-Fi bisa langsung masuk lewat alamat LAN.`
+                : `Port lokal otomatis anti-bentrok (TCP :${server.instance.network.javaPort} / UDP :${server.instance.crossplay.bedrockPort}). Nyalakan server untuk mengaktifkan Playit.gg Public Tunnel.`}
           </p>
           {tunnel?.claimUrl && (
-            <div className="pt-1 flex items-center gap-2">
+            <div className="pt-1 flex flex-wrap items-center gap-2">
               <Button
                 variant="amber"
                 size="xs"
@@ -212,7 +249,7 @@ export function OverviewConsoleTab({ server }: OverviewConsoleTabProps) {
             <TerminalIcon className="h-4 w-4 text-[#9CA3AF] shrink-0" />
             <div className="min-w-0 flex-1">
               <div className="text-[10px] uppercase tracking-wider text-[#9CA3AF]">
-                Java / Rust Client (Horizon)
+                Java / TLauncher / Rust ({hasPublicEndpoint ? 'Public' : lanIp ? 'LAN' : 'Local'})
               </div>
               <div className="text-xs font-mono text-[#F3F4F6] truncate select-all">
                 {javaEndpoint}
@@ -238,7 +275,7 @@ export function OverviewConsoleTab({ server }: OverviewConsoleTabProps) {
               <Smartphone className="h-4 w-4 text-emerald-400 shrink-0" />
               <div className="min-w-0 flex-1">
                 <div className="text-[10px] uppercase tracking-wider text-[#9CA3AF]">
-                  Bedrock (Mobile / PC)
+                  Bedrock HP / PC ({hasPublicEndpoint ? 'Public' : lanIp ? 'LAN' : 'Local'})
                 </div>
                 <div className="flex items-center gap-2 text-xs font-mono text-[#F3F4F6]">
                   <span className="truncate select-all">{bedrockHost}</span>

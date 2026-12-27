@@ -21,7 +21,16 @@ pub fn build_jvm_flags(
 
     match perf.jvm_preset {
         JvmPreset::LowLatencyZgc => {
-            if java_major_version >= 21 {
+            if java_major_version >= 24 {
+                // JDK 24/25+ (JEP 490): Generational ZGC is the only ZGC mode;
+                // passing -XX:+ZGenerational is deprecated/removed.
+                args.extend([
+                    "-XX:+UseZGC".to_string(),
+                    "-XX:+AlwaysPreTouch".to_string(),
+                    "-XX:+DisableExplicitGC".to_string(),
+                    "-XX:+PerfDisableSharedMem".to_string(),
+                ]);
+            } else if java_major_version >= 21 {
                 args.extend([
                     "-XX:+UseZGC".to_string(),
                     "-XX:+ZGenerational".to_string(),

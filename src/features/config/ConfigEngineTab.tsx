@@ -152,7 +152,22 @@ export function ConfigEngineTab({ server }: ConfigEngineTabProps) {
             <Coffee className="h-3.5 w-3.5 text-emerald-400" />
             Managed JVM Runtime (Adoptium Eclipse Temurin)
           </h3>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="emerald"
+              size="xs"
+              disabled={installingJdk !== null}
+              icon={
+                installingJdk === 25 ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Download className="h-3 w-3" />
+                )
+              }
+              onClick={() => void handleProvisionJdk(25)}
+            >
+              Install Temurin JDK 25 (LTS · MC 26.1+)
+            </Button>
             <Button
               variant="secondary"
               size="xs"
@@ -166,22 +181,7 @@ export function ConfigEngineTab({ server }: ConfigEngineTabProps) {
               }
               onClick={() => void handleProvisionJdk(21)}
             >
-              Install Temurin JDK 21 (LTS)
-            </Button>
-            <Button
-              variant="secondary"
-              size="xs"
-              disabled={installingJdk !== null}
-              icon={
-                installingJdk === 22 ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                ) : (
-                  <Download className="h-3 w-3" />
-                )
-              }
-              onClick={() => void handleProvisionJdk(22)}
-            >
-              Install Temurin JDK 22
+              Install Temurin JDK 21 (LTS · MC 1.21)
             </Button>
           </div>
         </div>
@@ -195,7 +195,9 @@ export function ConfigEngineTab({ server }: ConfigEngineTabProps) {
               setDraft({ ...draft, javaPath: e.target.value || null })
             }
           >
-            <option value="">Auto-detect best Java 21+ (or auto-download Temurin 21)</option>
+            <option value="">
+              Auto-detect sesuai versi MC (JDK 25 untuk 26.1+, JDK 21 untuk 1.20.5–1.21.x)
+            </option>
             {javaRuntimes.map((rt) => (
               <option key={rt.path} value={rt.path}>
                 Java {rt.majorVersion} {rt.managedByAethercore ? '[Managed]' : '[Host]'} — {rt.path}

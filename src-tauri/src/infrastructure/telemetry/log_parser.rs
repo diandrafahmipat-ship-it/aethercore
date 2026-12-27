@@ -202,9 +202,37 @@ pub fn parse_log_signal(
     if clean_line.contains("OutOfMemoryError")
         || clean_line.contains("A fatal error has been detected by the Java Runtime Environment")
         || clean_line.contains("The server has stopped responding!")
+        || clean_line.contains("requires running the server with Java")
+        || clean_line.contains("UnsupportedClassVersionError")
+        || clean_line.contains("Unrecognized VM option")
+        || clean_line.contains("FAILED TO BIND TO PORT")
+        || clean_line.contains("Perhaps a server is already running on that port")
     {
         return Some(ParsedLogSignal::FatalCrash(clean_line.to_string()));
     }
 
     None
 }
+
+/// Returns true if the fatal error is a deterministic configuration/environment error
+/// where blindly repeating identical restarts in the watchdog will always fail.
+pub fn is_deterministic_startup_error(reason: &str) -> bool {
+    reason.contains("requires running the server with Java")
+        || reason.contains("UnsupportedClassVersionError")
+        || reason.contains("Unrecognized VM option")
+        || reason.contains("FAILED TO BIND TO PORT")
+        || reason.contains("Perhaps a server is already running on that port")
+}
+
+/// Extracts the required Java major version from a server startup error message
+/// such as `"Minecraft 26.1 and newer requires running the server with Java 25 or above"`.
+pub fn extract_required_java_from_log(reason: &str) -> Option<u32> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let re = RE
+        .get_or_init(|| Regex::new(r"with Java\s+([0-9]{1,2})\s+or above").ok())
+        .as_ref()?;
+    re.captures(reason)
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<u32>().ok())
+}
+

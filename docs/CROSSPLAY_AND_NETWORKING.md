@@ -16,13 +16,13 @@ When the **Universal Cross-Play Preset** is enabled during server creation (defa
 | **SkinsRestorer** | Displays skins properly for Bedrock, offline, and custom/Rust clients | Automatic |
 | **Chunky** | Pre-generates world chunks so far-apart players never trigger CPU spikes | Controlled directly from UI |
 
-### GeyserMC & Floodgate Topology Synchronization
-AetherCore automatically patches Geyser's `config.yml` to prevent handshake failures:
-- `bedrock.port`: synced to your chosen UDP port (default `19132`, customizable e.g. `25579`).
+### GeyserMC & Floodgate Topology Synchronization (Geyser v2.13 / Config v12)
+AetherCore automatically patches Geyser's `config.yml` using the native v12 schema so handshake failures never happen:
+- `bedrock.port`: synced to your conflict-free UDP port (default `19132`, automatically shifted if occupied by another server).
+- `bedrock.transport`: `both` — enables **BOTH classic RakNet UDP** (for Android/iOS/PC Bedrock, non-Xbox clients, and Playit.gg UDP tunnels) AND **modern NetherNet WebRTC** (bound cleanly on `bedrock.webrtc-port = port + 100`).
 - `bedrock.clone-remote-port`: `false` (explicit port control).
-- `remote.address`: `auto` when running in Paper/Purpur/Spigot plugin mode with Floodgate, or `127.0.0.1` in explicit mode.
-- `remote.port`: `auto` in plugin auto-mode, or synced numeric Java TCP port in explicit mode.
-- `remote.auth-type`: `offline` by default when `allowCrackedBedrock` is enabled and `onlineMode` is disabled (allows **non-Xbox/cracked Bedrock mobile/PC**, **Xbox Bedrock**, **TLauncher/non-premium Java**, and **Rust clients** in one world), or `floodgate` when Xbox Live verification is explicitly required.
+- `java.address` / `java.port`: synced to `127.0.0.1` and the server's active Java TCP port.
+- `java.auth-type`: `offline` by default when `allowCrackedBedrock` is enabled and `onlineMode` is disabled (allows **non-Xbox/cracked Bedrock mobile/PC**, **Xbox Bedrock**, **TLauncher/non-premium Java**, and **Rust clients** in one world), or `floodgate` when Xbox Live verification is explicitly required.
 - `floodgate/config.yml` -> `username-prefix`: `.` (customizable in **Config & Engine**).
 
 ### Non-Premium (TLauncher / Cracked), Non-Xbox Bedrock & Rust Client Compatibility (e.g., Horizon)

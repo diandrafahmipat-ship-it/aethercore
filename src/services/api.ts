@@ -23,6 +23,7 @@ import type {
   ServerMetrics,
   ServerSummary,
   StagedOperation,
+  SuggestedPorts,
   TunnelStatus,
   WorldInfo,
 } from './types';
@@ -94,6 +95,11 @@ export const api = {
   stopTunnel: (serverId: string) => call<void>('stop_tunnel', { serverId }),
   checkServerPorts: (serverId: string) =>
     call<PortCheckReport>('check_server_ports', { serverId }),
+  suggestFreePorts: (preferredJava?: number, preferredBedrock?: number) =>
+    call<SuggestedPorts>('suggest_free_ports', {
+      preferredJava: preferredJava ?? null,
+      preferredBedrock: preferredBedrock ?? null,
+    }),
 
   // Mods, Plugins, Staging & Curated Tools
   listInstalledAddons: (serverId: string) =>

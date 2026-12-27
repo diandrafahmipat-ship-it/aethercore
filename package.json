@@ -1,7 +1,7 @@
 {
   "name": "aethercore",
   "private": true,
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "AetherCore — Cross-Platform 24/7 Minecraft Universal Server Studio",
   "type": "module",
   "scripts": {

@@ -108,18 +108,21 @@ fn geyser_and_floodgate_yaml_patcher_syncs_ports_and_auth() {
     let parsed: serde_yaml::Value = serde_yaml::from_str(&geyser_yaml).unwrap();
 
     assert_eq!(parsed["bedrock"]["port"].as_u64(), Some(25579));
+    assert_eq!(parsed["bedrock"]["webrtc-port"].as_u64(), Some(25679));
+    assert_eq!(parsed["bedrock"]["transport"].as_str(), Some("both"));
     assert_eq!(parsed["bedrock"]["compression-level"].as_u64(), Some(6));
-    assert_eq!(parsed["remote"]["address"].as_str(), Some("auto"));
-    assert_eq!(parsed["remote"]["port"].as_str(), Some("auto"));
-    assert_eq!(parsed["remote"]["auth-type"].as_str(), Some("offline"));
-    assert_eq!(parsed["passthrough-motd"].as_bool(), Some(true));
+    assert_eq!(parsed["java"]["address"].as_str(), Some("127.0.0.1"));
+    assert_eq!(parsed["java"]["port"].as_u64(), Some(25565));
+    assert_eq!(parsed["java"]["auth-type"].as_str(), Some("offline"));
+    assert_eq!(parsed["motd"]["passthrough-motd"].as_bool(), Some(true));
+    assert_eq!(parsed["config-version"].as_u64(), Some(12));
 
     // 2. Xbox Live Floodgate mode (allow_cracked_bedrock = false)
     cfg.allow_cracked_bedrock = false;
     let fg_mode_yaml = patch_geyser_yaml("", &cfg, 25565, true).expect("patch geyser floodgate");
     let parsed_fg_mode: serde_yaml::Value = serde_yaml::from_str(&fg_mode_yaml).unwrap();
     assert_eq!(
-        parsed_fg_mode["remote"]["auth-type"].as_str(),
+        parsed_fg_mode["java"]["auth-type"].as_str(),
         Some("floodgate")
     );
 
@@ -128,10 +131,10 @@ fn geyser_and_floodgate_yaml_patcher_syncs_ports_and_auth() {
     let explicit_yaml = patch_geyser_yaml("", &cfg, 25569, true).expect("patch explicit");
     let parsed_explicit: serde_yaml::Value = serde_yaml::from_str(&explicit_yaml).unwrap();
     assert_eq!(
-        parsed_explicit["remote"]["address"].as_str(),
+        parsed_explicit["java"]["address"].as_str(),
         Some("127.0.0.1")
     );
-    assert_eq!(parsed_explicit["remote"]["port"].as_u64(), Some(25569));
+    assert_eq!(parsed_explicit["java"]["port"].as_u64(), Some(25569));
 
     // 4. Floodgate config
     cfg.floodgate_prefix = "BE_".to_string();
@@ -374,6 +377,13 @@ fn log_parser_and_jvm_flags_behave_accurately() {
     assert!(flags_j21.contains(&"-XX:+UseZGC".to_string()));
     assert!(flags_j21.contains(&"-XX:+ZGenerational".to_string()));
 
+    let flags_j25 = build_jvm_flags(&perf, 25, 8192).unwrap();
+    assert!(flags_j25.contains(&"-XX:+UseZGC".to_string()));
+    assert!(
+        !flags_j25.contains(&"-XX:+ZGenerational".to_string()),
+        "JDK 24/25+ must NOT emit removed -XX:+ZGenerational flag"
+    );
+
     let flags_j17 = build_jvm_flags(&perf, 17, 8192).unwrap();
     assert!(flags_j17.contains(&"-XX:+UseG1GC".to_string())); // Safe fallback
 }
@@ -416,3 +426,96 @@ fn paper_fill_v3_parser_and_version_sorting_handle_classic_and_year_versions() {
     assert_eq!(artifact.sha256.as_deref(), Some("abc123"));
     assert!(artifact.download_url.starts_with("https://fill-data.papermc.io/"));
 }
+
+#[test]
+fn java_version_resolver_and_deterministic_crash_parser_handle_mc_26_plus() {
+    use aethercore_lib::domain::telemetry::JavaRuntimeInfo;
+    use aethercore_lib::infrastructure::process::jvm_provisioner::{
+        required_java_major, select_best_java,
+    };
+    use aethercore_lib::infrastructure::telemetry::log_parser::{
+        extract_required_java_from_log, is_deterministic_startup_error,
+    };
+
+    assert_eq!(required_java_major("26.3"), 25);
+    assert_eq!(required_java_major("26.1.1"), 25);
+    assert_eq!(required_java_major("1.21.11"), 21);
+    assert_eq!(required_java_major("1.20.5"), 21);
+    assert_eq!(required_java_major("1.20.4"), 17);
+
+    let runtimes = vec![
+        JavaRuntimeInfo {
+            path: "/usr/lib/jvm/java-21/bin/java".into(),
+            version_raw: "openjdk 21.0.7".into(),
+            major_version: 21,
+            managed_by_aethercore: false,
+        },
+        JavaRuntimeInfo {
+            path: "/opt/managed/temurin-25/bin/java".into(),
+            version_raw: "openjdk 25.0.5".into(),
+            major_version: 25,
+            managed_by_aethercore: true,
+        },
+    ];
+    assert_eq!(
+        select_best_java(&runtimes, 25).unwrap().major_version,
+        25
+    );
+    assert_eq!(
+        select_best_java(&runtimes, 21).unwrap().major_version,
+        21
+    );
+
+    let err_line = "Minecraft 26.1 and newer requires running the server with Java 25 or above.";
+    assert!(is_deterministic_startup_error(err_line));
+    assert_eq!(extract_required_java_from_log(err_line), Some(25));
+    assert_eq!(
+        parse_log_signal(err_line, ".", 3000),
+        Some(ParsedLogSignal::FatalCrash(err_line.to_string()))
+    );
+}
+
+#[test]
+fn live_os_port_conflict_allocator_avoids_bound_tcp_and_udp_sockets() {
+    use std::collections::HashSet;
+    use std::net::{TcpListener, UdpSocket};
+    use aethercore_lib::infrastructure::networking::port_check::{
+        is_tcp_port_free, is_udp_port_free, suggest_conflict_free_ports,
+    };
+
+    // Hold real OS TCP and UDP sockets to simulate another Minecraft server running
+    let busy_tcp = TcpListener::bind(("0.0.0.0", 0)).unwrap();
+    let busy_tcp_port = busy_tcp.local_addr().unwrap().port();
+    let busy_udp = UdpSocket::bind(("0.0.0.0", 0)).unwrap();
+    let busy_udp_port = busy_udp.local_addr().unwrap().port();
+
+    assert!(!is_tcp_port_free(busy_tcp_port));
+    assert!(!is_udp_port_free(busy_udp_port));
+
+    let suggested = suggest_conflict_free_ports(
+        busy_tcp_port,
+        busy_udp_port,
+        &HashSet::new(),
+        &HashSet::new(),
+    );
+    assert!(suggested.java_was_busy);
+    assert!(suggested.bedrock_was_busy);
+    assert_ne!(suggested.java_port, busy_tcp_port);
+    assert_ne!(suggested.bedrock_port, busy_udp_port);
+    assert!(is_tcp_port_free(suggested.java_port));
+    assert!(is_udp_port_free(suggested.bedrock_port));
+}
+
+#[test]
+fn playit_v2_stdio_ipc_lifecycle_parser_extracts_subscribe_and_events() {
+    use aethercore_lib::infrastructure::networking::playit::extract_playit_lifecycle;
+
+    let sub_line = r#"{"message_kind":"response","data":{"ipc_version":3,"request_id":1,"response":{"type":"subscribe","data":{"snapshot":{"lifecycle":{"state":"waiting_for_secret"}}}}}}"#;
+    let lc = extract_playit_lifecycle(sub_line).unwrap();
+    assert_eq!(lc.get("state").and_then(|v| v.as_str()), Some("waiting_for_secret"));
+
+    let run_line = r#"{"message_kind":"event","data":{"ipc_version":3,"event":{"type":"lifecycle","data":{"state":"running","data":{"tunnels":[{"display_address":"aether.gl.joinmc.link","destination":"127.0.0.1:25565","is_disabled":false}]}}}}}"#;
+    let lc2 = extract_playit_lifecycle(run_line).unwrap();
+    assert_eq!(lc2.get("state").and_then(|v| v.as_str()), Some("running"));
+}
+

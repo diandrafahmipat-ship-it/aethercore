@@ -170,8 +170,10 @@ fn get_or_insert_mapping<'a>(map: &'a mut Mapping, key: &str) -> &'a mut Mapping
     }
 }
 
-/// Patches GeyserMC YAML content with synchronized Bedrock port, remote address/port topology,
-/// and auth-type (`offline` for non-Xbox/cracked Bedrock + Xbox Bedrock, or `floodgate` for Xbox-only).
+/// Patches GeyserMC YAML content using Geyser v2.13 (`config-version: 12`) native schema:
+/// - `bedrock.transport: both` so BOTH classic RakNet UDP (Playit.gg UDP, Android/iOS/PC Bedrock,
+///   non-Xbox clients) AND NetherNet WebRTC work simultaneously on non-colliding UDP ports.
+/// - `java.auth-type`: `offline` for non-Xbox/cracked Bedrock + Xbox Bedrock, or `floodgate` for Xbox-only.
 pub fn patch_geyser_yaml(
     existing_yaml: &str,
     crossplay: &CrossPlayConfig,
@@ -187,46 +189,58 @@ pub fn patch_geyser_yaml(
 
     let root_map = ensure_yaml_mapping(&mut root);
 
+    // Clean obsolete Geyser v4 root keys to avoid migration warnings or duplicate sections
+    for legacy_key in [
+        "remote",
+        "allow-third-party-capes",
+        "passthrough-motd",
+        "passthrough-player-counts",
+        "forward-player-ping",
+        "above-bedrock-nether-building",
+    ] {
+        root_map.remove(Value::String(legacy_key.into()));
+    }
+
+    // Dedicated UDP port for NetherNet WebRTC so classic RakNet owns `bedrock.port` cleanly
+    let webrtc_port = if crossplay.bedrock_port <= 65435 {
+        crossplay.bedrock_port + 100
+    } else {
+        crossplay.bedrock_port.saturating_sub(100)
+    };
+
     // bedrock section
     {
         let bedrock = get_or_insert_mapping(root_map, "bedrock");
+        bedrock.remove(Value::String("motd1".into()));
+        bedrock.remove(Value::String("motd2".into()));
         bedrock.insert(Value::String("address".into()), Value::String("0.0.0.0".into()));
         bedrock.insert(
             Value::String("port".into()),
             Value::Number(serde_yaml::Number::from(crossplay.bedrock_port)),
         );
+        bedrock.insert(
+            Value::String("webrtc-port".into()),
+            Value::Number(serde_yaml::Number::from(webrtc_port)),
+        );
+        bedrock.insert(
+            Value::String("transport".into()),
+            Value::String("both".into()),
+        );
         bedrock.insert(Value::String("clone-remote-port".into()), Value::Bool(false));
-        bedrock.insert(
-            Value::String("motd1".into()),
-            Value::String("AetherCore Universal Server".into()),
-        );
-        bedrock.insert(
-            Value::String("motd2".into()),
-            Value::String("Cross-Play Java + Bedrock + Custom Clients".into()),
-        );
     }
 
-    // remote section
+    // java section (renamed from `remote` in Geyser config-version 5+)
     {
-        let remote = get_or_insert_mapping(root_map, "remote");
-        let use_auto = is_plugin_platform && crossplay.geyser_remote_mode == "auto";
-
-        remote.insert(
+        let java = get_or_insert_mapping(root_map, "java");
+        let _use_auto = is_plugin_platform && crossplay.geyser_remote_mode == "auto";
+        java.insert(
             Value::String("address".into()),
-            Value::String(if use_auto { "auto" } else { "127.0.0.1" }.into()),
+            Value::String("127.0.0.1".into()),
         );
-
-        if use_auto {
-            remote.insert(
-                Value::String("port".into()),
-                Value::String("auto".into()),
-            );
-        } else {
-            remote.insert(
-                Value::String("port".into()),
-                Value::Number(serde_yaml::Number::from(java_port)),
-            );
-        }
+        java.insert(
+            Value::String("port".into()),
+            Value::Number(serde_yaml::Number::from(java_port)),
+        );
 
         // Critical: when `allow_cracked_bedrock` is enabled (default), use `offline` auth-type
         // so Mobile/PC Bedrock players WITHOUT an Xbox/Microsoft account (and Xbox players too)
@@ -240,9 +254,44 @@ pub fn patch_geyser_yaml(
         } else {
             "offline"
         };
-        remote.insert(
+        java.insert(
             Value::String("auth-type".into()),
             Value::String(auth_type.into()),
+        );
+    }
+
+    // motd section
+    {
+        let motd = get_or_insert_mapping(root_map, "motd");
+        motd.insert(
+            Value::String("primary-motd".into()),
+            Value::String("AetherCore Universal Server".into()),
+        );
+        motd.insert(
+            Value::String("secondary-motd".into()),
+            Value::String("Cross-Play Java + Bedrock + Custom Clients".into()),
+        );
+        motd.insert(Value::String("passthrough-motd".into()), Value::Bool(true));
+        motd.insert(
+            Value::String("passthrough-player-counts".into()),
+            Value::Bool(true),
+        );
+        motd.insert(
+            Value::String("integrated-ping-passthrough".into()),
+            Value::Bool(true),
+        );
+    }
+
+    // gameplay section
+    {
+        let gameplay = get_or_insert_mapping(root_map, "gameplay");
+        gameplay.insert(
+            Value::String("forward-player-ping".into()),
+            Value::Bool(true),
+        );
+        gameplay.insert(
+            Value::String("above-bedrock-nether-building".into()),
+            Value::Bool(true),
         );
     }
 
@@ -251,28 +300,8 @@ pub fn patch_geyser_yaml(
         Value::String("key.pem".into()),
     );
     root_map.insert(
-        Value::String("passthrough-motd".into()),
-        Value::Bool(true),
-    );
-    root_map.insert(
-        Value::String("passthrough-player-counts".into()),
-        Value::Bool(true),
-    );
-    root_map.insert(
-        Value::String("forward-player-ping".into()),
-        Value::Bool(true),
-    );
-    root_map.insert(
-        Value::String("above-bedrock-nether-building".into()),
-        Value::Bool(true),
-    );
-    root_map.insert(
-        Value::String("allow-third-party-capes".into()),
-        Value::Bool(true),
-    );
-    root_map.insert(
         Value::String("config-version".into()),
-        Value::Number(serde_yaml::Number::from(4)),
+        Value::Number(serde_yaml::Number::from(12)),
     );
 
     serde_yaml::to_string(&root)

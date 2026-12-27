@@ -12,7 +12,7 @@ use crate::domain::telemetry::{
     ConsoleLogLine, HostTelemetry, JavaRuntimeInfo, ServerMetrics, TunnelStatus,
 };
 use crate::domain::worlds::{CreateWorldRequest, DimensionKind, WorldInfo};
-use crate::infrastructure::networking::port_check::PortCheckReport;
+use crate::infrastructure::networking::port_check::{PortCheckReport, SuggestedPorts};
 use crate::presentation::dto::{AddonMutationResultDto, RamRecommendationDto};
 
 type CmdResult<T> = Result<T, IpcError>;
@@ -203,6 +203,16 @@ pub async fn check_server_ports(
     server_id: String,
 ) -> CmdResult<PortCheckReport> {
     svc.check_server_ports(&server_id).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn suggest_free_ports(
+    svc: State<'_, Arc<AppService>>,
+    preferred_java: Option<u16>,
+    preferred_bedrock: Option<u16>,
+) -> CmdResult<SuggestedPorts> {
+    svc.suggest_free_ports(preferred_java, preferred_bedrock)
+        .map_err(Into::into)
 }
 
 #[tauri::command]

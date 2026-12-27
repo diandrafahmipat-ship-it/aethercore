@@ -8,7 +8,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::domain::error::{DomainError, DomainResult};
 
-const USER_AGENT: &str = "AetherCore/1.0.3 (https://github.com/diandrafahmipat-ship-it/aethercore)";
+const USER_AGENT: &str = "AetherCore/1.0.4 (https://github.com/diandrafahmipat-ship-it/aethercore)";
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(120);
 
 /// Shared async HTTP client with throttled streaming download, speed reporting, and SHA256 verification.

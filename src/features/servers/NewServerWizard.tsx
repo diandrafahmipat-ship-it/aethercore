@@ -89,6 +89,10 @@ export function NewServerWizard() {
   const [simDistance, setSimDistance] = useState(7);
   const [acceptEula, setAcceptEula] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [portStatusNote, setPortStatusNote] = useState<{
+    tone: 'emerald' | 'amber';
+    text: string;
+  } | null>(null);
 
   useEffect(() => {
     if (!open || !isTauriRuntime()) return;
@@ -98,6 +102,25 @@ export function NewServerWizard() {
         setSafeMaxRam(rec.safeMaxMb);
         setMaxRamMb(rec.recommendedMb);
         setMinRamMb(Math.min(2048, rec.recommendedMb));
+      })
+      .catch(() => {});
+
+    api
+      .suggestFreePorts(25565, 19132)
+      .then((res) => {
+        setJavaPort(res.javaPort);
+        setCrossplay((prev) => ({ ...prev, bedrockPort: res.bedrockPort }));
+        if (res.javaWasBusy || res.bedrockWasBusy) {
+          setPortStatusNote({
+            tone: 'amber',
+            text: `Port standar terdeteksi dipakai server/proses lain — otomatis dialihkan ke TCP :${res.javaPort} & UDP :${res.bedrockPort} agar tidak bentrok.`,
+          });
+        } else {
+          setPortStatusNote({
+            tone: 'emerald',
+            text: `Port TCP :${res.javaPort} & UDP :${res.bedrockPort} diverifikasi kosong dan bebas bentrok di sistem ini.`,
+          });
+        }
       })
       .catch(() => {});
   }, [open]);
@@ -459,6 +482,18 @@ export function NewServerWizard() {
                           />
                         </label>
                       </div>
+
+                      {portStatusNote && (
+                        <div
+                          className={`rounded-lg px-3 py-2 text-[11.5px] border ${
+                            portStatusNote.tone === 'amber'
+                              ? 'bg-amber-500/10 border-amber-500/25 text-amber-300'
+                              : 'bg-emerald-500/[0.07] border-emerald-500/20 text-emerald-300'
+                          }`}
+                        >
+                          {portStatusNote.text}
+                        </div>
+                      )}
 
                       <div className="space-y-2">
                         <span className="text-xs font-medium text-[#D1D5DB]">

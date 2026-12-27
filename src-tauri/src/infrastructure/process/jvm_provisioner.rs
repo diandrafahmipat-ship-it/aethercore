@@ -217,7 +217,55 @@ fn adoptium_arch() -> DomainResult<&'static str> {
     }
 }
 
-/// Downloads and unpacks Eclipse Temurin JDK (21 or 22) via Adoptium API into `runtimes_dir`.
+/// Determines the minimum required Java major version for a given Minecraft server version.
+/// - Minecraft 26.1+ (year-based versioning, e.g. 26.1, 26.3) requires Java 25+.
+/// - Minecraft 1.20.5 – 1.21.x requires Java 21+.
+/// - Minecraft 1.17 – 1.20.4 (and legacy Paper/Spigot) works on Java 17+.
+pub fn required_java_major(minecraft_version: &str) -> u32 {
+    let nums: Vec<u32> = minecraft_version
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<u32>().ok())
+        .collect();
+
+    let major = nums.first().copied().unwrap_or(1);
+    let minor = nums.get(1).copied().unwrap_or(21);
+    let patch = nums.get(2).copied().unwrap_or(0);
+
+    if major >= 26 {
+        25
+    } else if major == 1 && (minor >= 21 || (minor == 20 && patch >= 5)) {
+        21
+    } else {
+        17
+    }
+}
+
+/// Selects the best available Java runtime satisfying `major_version >= required_major`.
+/// Prefers an exact major-version match (managed before host), otherwise falls back to the
+/// lowest compatible newer major version (managed before host) for maximum plugin/mod stability.
+pub fn select_best_java(
+    runtimes: &[JavaRuntimeInfo],
+    required_major: u32,
+) -> Option<JavaRuntimeInfo> {
+    let mut compatible: Vec<&JavaRuntimeInfo> = runtimes
+        .iter()
+        .filter(|j| j.major_version >= required_major)
+        .collect();
+
+    compatible.sort_by(|a, b| {
+        let a_exact = a.major_version == required_major;
+        let b_exact = b.major_version == required_major;
+        b_exact
+            .cmp(&a_exact)
+            .then_with(|| b.managed_by_aethercore.cmp(&a.managed_by_aethercore))
+            .then_with(|| a.major_version.cmp(&b.major_version))
+    });
+
+    compatible.first().cloned().cloned()
+}
+
+/// Downloads and unpacks Eclipse Temurin JDK (17, 21, 22, or 25 LTS) via Adoptium API into `runtimes_dir`.
 pub async fn provision_temurin_jdk<F>(
     http: &HttpClient,
     runtimes_dir: &Path,
@@ -227,9 +275,9 @@ pub async fn provision_temurin_jdk<F>(
 where
     F: FnMut(u64, Option<u64>, u64),
 {
-    if major_version != 21 && major_version != 22 && major_version != 17 {
+    if !matches!(major_version, 17 | 21 | 22 | 25) {
         return Err(DomainError::Validation(format!(
-            "Supported managed Temurin JDK versions are 17, 21, and 22 (got {major_version})"
+            "Supported managed Temurin JDK versions are 17, 21, 22, and 25 (got {major_version})"
         )));
     }
 
