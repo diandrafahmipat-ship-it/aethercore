@@ -1,4 +1,9 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 use crate::domain::error::DomainResult;
 use crate::domain::server::{CrossPlayConfig, ServerEngine};
@@ -11,31 +16,55 @@ pub struct CrossPlayInstallOutcome {
     pub warnings: Vec<String>,
 }
 
-/// Automatically downloads and installs the Universal Cross-Play suite matching `engine` and `mc_version`:
-/// GeyserMC, Floodgate, ViaVersion, ViaBackwards, ViaRewind, SkinsRestorer, Chunky, and optional Distant Horizons.
+#[derive(Debug, Clone)]
+pub struct CrossPlayProgressUpdate {
+    pub completed: usize,
+    pub total: usize,
+    pub current_item: String,
+    pub speed_bps: u64,
+}
+
+enum SuiteDownloadSpec {
+    DirectUrl {
+        label: String,
+        url: String,
+        filename: String,
+    },
+    ModrinthSlug {
+        label: String,
+        slug: String,
+    },
+}
+
+/// Concurrently downloads and installs the Universal Cross-Play suite matching `engine` and `mc_version`:
+/// GeyserMC, Floodgate, ViaVersion, ViaBackwards, ViaRewind, SkinsRestorer, Chunky,
+/// optional Distant Horizons, and optional AuthMeReloaded.
+/// Reuses local cache files when present to dramatically accelerate repeated server creation.
+#[allow(clippy::too_many_arguments)]
 pub async fn install_crossplay_suite<F>(
     http: &HttpClient,
     server_dir: &Path,
+    cache_dir: &Path,
     engine: ServerEngine,
     mc_version: &str,
     config: &CrossPlayConfig,
-    mut on_status: F,
+    on_progress: F,
 ) -> DomainResult<CrossPlayInstallOutcome>
 where
-    F: FnMut(String),
+    F: Fn(CrossPlayProgressUpdate) + Send + Sync + 'static,
 {
     let addon_dir = server_dir.join(engine.addon_folder());
     tokio::fs::create_dir_all(&addon_dir).await?;
-
-    let mut installed = Vec::new();
-    let mut warnings = Vec::new();
+    tokio::fs::create_dir_all(cache_dir).await?;
 
     if !config.enabled {
         return Ok(CrossPlayInstallOutcome {
-            installed,
-            warnings,
+            installed: Vec::new(),
+            warnings: Vec::new(),
         });
     }
+
+    let mut specs: Vec<SuiteDownloadSpec> = Vec::new();
 
     // 1. GeyserMC via official GeyserMC download API
     if config.install_geyser {
@@ -50,17 +79,13 @@ where
             _ => None,
         };
         if let Some((plat, filename)) = geyser_platform {
-            on_status(format!("Downloading GeyserMC ({plat})..."));
-            let url = format!(
-                "https://download.geysermc.org/v2/projects/geyser/versions/latest/builds/latest/downloads/{plat}"
-            );
-            match http
-                .download_file(&url, &addon_dir.join(filename), None, |_, _| {})
-                .await
-            {
-                Ok(_) => installed.push(filename.to_string()),
-                Err(e) => warnings.push(format!("GeyserMC download failed: {e}")),
-            }
+            specs.push(SuiteDownloadSpec::DirectUrl {
+                label: format!("GeyserMC ({plat})"),
+                url: format!(
+                    "https://download.geysermc.org/v2/projects/geyser/versions/latest/builds/latest/downloads/{plat}"
+                ),
+                filename: filename.to_string(),
+            });
         }
     }
 
@@ -76,54 +101,254 @@ where
             _ => None,
         };
         if let Some((plat, filename)) = fg_platform {
-            on_status(format!("Downloading Floodgate ({plat})..."));
-            let url = format!(
-                "https://download.geysermc.org/v2/projects/floodgate/versions/latest/builds/latest/downloads/{plat}"
-            );
-            match http
-                .download_file(&url, &addon_dir.join(filename), None, |_, _| {})
-                .await
-            {
-                Ok(_) => installed.push(filename.to_string()),
-                Err(e) => warnings.push(format!("Floodgate download failed: {e}")),
-            }
+            specs.push(SuiteDownloadSpec::DirectUrl {
+                label: format!("Floodgate ({plat})"),
+                url: format!(
+                    "https://download.geysermc.org/v2/projects/floodgate/versions/latest/builds/latest/downloads/{plat}"
+                ),
+                filename: filename.to_string(),
+            });
         }
     }
 
-    // 3. Modrinth-hosted universal plugins/mods
-    let mut modrinth_targets: Vec<(&str, &str)> = Vec::new();
+    // 3. Modrinth-hosted universal multi-version & compatibility suite
     if config.install_viaversion {
-        modrinth_targets.push(("ViaVersion", "viaversion"));
-        modrinth_targets.push(("ViaBackwards", "viabackwards"));
         if engine.supports_plugins() {
-            modrinth_targets.push(("ViaRewind", "viarewind"));
-        }
-    }
-    if config.install_skins_restorer && engine.supports_plugins() {
-        modrinth_targets.push(("SkinsRestorer", "skinsrestorer"));
-    }
-    if config.install_chunky {
-        modrinth_targets.push(("Chunky", "chunky"));
-    }
-    if config.install_distant_horizons {
-        if engine.supports_plugins() {
-            modrinth_targets.push(("Distant Horizons Support", "distant-horizons-support"));
-        } else {
-            modrinth_targets.push(("Distant Horizons", "distanthorizons"));
+            specs.push(SuiteDownloadSpec::ModrinthSlug {
+                label: "ViaVersion (Semua Versi Baru)".into(),
+                slug: "viaversion".into(),
+            });
+            specs.push(SuiteDownloadSpec::ModrinthSlug {
+                label: "ViaBackwards (Versi Lama)".into(),
+                slug: "viabackwards".into(),
+            });
+            specs.push(SuiteDownloadSpec::ModrinthSlug {
+                label: "ViaRewind (Versi Klasik 1.8+)".into(),
+                slug: "viarewind".into(),
+            });
+        } else if engine == ServerEngine::Fabric {
+            specs.push(SuiteDownloadSpec::ModrinthSlug {
+                label: "ViaVersion (Fabric)".into(),
+                slug: "viaversion".into(),
+            });
+            specs.push(SuiteDownloadSpec::ModrinthSlug {
+                label: "ViaBackwards (Fabric)".into(),
+                slug: "viabackwards".into(),
+            });
         }
     }
 
-    for (label, slug) in modrinth_targets {
-        on_status(format!("Installing {label}..."));
-        match resolve_modrinth_latest_version(http, slug, engine, mc_version).await {
-            Ok((_ver, file)) => {
-                let dest = addon_dir.join(&file.filename);
-                match http.download_file(&file.url, &dest, None, |_, _| {}).await {
-                    Ok(_) => installed.push(file.filename),
-                    Err(e) => warnings.push(format!("{label} download failed: {e}")),
+    if config.install_skins_restorer && engine.supports_plugins() {
+        specs.push(SuiteDownloadSpec::ModrinthSlug {
+            label: "SkinsRestorer (Skin Non-Premium/Bedrock)".into(),
+            slug: "skinsrestorer".into(),
+        });
+    }
+
+    if config.install_chunky {
+        specs.push(SuiteDownloadSpec::ModrinthSlug {
+            label: "Chunky (Pre-Gen Map Jarak Jauh)".into(),
+            slug: "chunky".into(),
+        });
+    }
+
+    if config.install_distant_horizons {
+        let (label, slug) = if engine.supports_plugins() {
+            ("Distant Horizons Support", "distant-horizons-support")
+        } else {
+            ("Distant Horizons", "distanthorizons")
+        };
+        specs.push(SuiteDownloadSpec::ModrinthSlug {
+            label: label.into(),
+            slug: slug.into(),
+        });
+    }
+
+    if config.install_authme && engine.supports_plugins() {
+        specs.push(SuiteDownloadSpec::ModrinthSlug {
+            label: "AuthMeReloaded (Login Akun Offline)".into(),
+            slug: "authmereloaded".into(),
+        });
+    }
+
+    let total = specs.len();
+    if total == 0 {
+        return Ok(CrossPlayInstallOutcome {
+            installed: Vec::new(),
+            warnings: Vec::new(),
+        });
+    }
+
+    let cb = Arc::new(on_progress);
+    let completed = Arc::new(AtomicUsize::new(0));
+    let last_speed = Arc::new(AtomicU64::new(0));
+    let sem = Arc::new(Semaphore::new(4));
+    let mut join_set: JoinSet<Result<String, String>> = JoinSet::new();
+
+    cb(CrossPlayProgressUpdate {
+        completed: 0,
+        total,
+        current_item: format!("Menyiapkan {total} plugin Cross-Play secara paralel..."),
+        speed_bps: 0,
+    });
+
+    for spec in specs {
+        let http_c = http.clone();
+        let addon_dir_c = addon_dir.clone();
+        let cache_dir_c = cache_dir.to_path_buf();
+        let mc_ver_c = mc_version.to_string();
+        let sem_c = Arc::clone(&sem);
+        let cb_c = Arc::clone(&cb);
+        let completed_c = Arc::clone(&completed);
+        let speed_c = Arc::clone(&last_speed);
+
+        join_set.spawn(async move {
+            let Ok(_permit) = sem_c.acquire().await else {
+                return Err("Semaphore closed".to_string());
+            };
+
+            let result = match spec {
+                SuiteDownloadSpec::DirectUrl {
+                    label,
+                    url,
+                    filename,
+                } => {
+                    let cached = cache_dir_c.join(&filename);
+                    let dest = addon_dir_c.join(&filename);
+                    cb_c(CrossPlayProgressUpdate {
+                        completed: completed_c.load(Ordering::Relaxed),
+                        total,
+                        current_item: format!("Mengunduh {label}..."),
+                        speed_bps: speed_c.load(Ordering::Relaxed),
+                    });
+
+                    // Reuse recently cached direct build (< 24h old) for instant provisioning
+                    if is_fresh_cache(&cached, 24 * 3600)
+                        && tokio::fs::copy(&cached, &dest).await.is_ok()
+                    {
+                        Ok((label, filename))
+                    } else {
+                        let speed_inner = Arc::clone(&speed_c);
+                        let cb_inner = Arc::clone(&cb_c);
+                        let comp_inner = Arc::clone(&completed_c);
+                        let label_inner = label.clone();
+                        match http_c
+                            .download_file_with_speed(&url, &cached, None, move |dl, tot, bps| {
+                                speed_inner.store(bps, Ordering::Relaxed);
+                                let size_info = match tot {
+                                    Some(t) if t > 0 => format!(
+                                        " ({:.1}/{:.1} MB)",
+                                        dl as f64 / 1_048_576.0,
+                                        t as f64 / 1_048_576.0
+                                    ),
+                                    _ => format!(" ({:.1} MB)", dl as f64 / 1_048_576.0),
+                                };
+                                cb_inner(CrossPlayProgressUpdate {
+                                    completed: comp_inner.load(Ordering::Relaxed),
+                                    total,
+                                    current_item: format!("Mengunduh {label_inner}{size_info}..."),
+                                    speed_bps: bps,
+                                });
+                            })
+                            .await
+                        {
+                            Ok(_) => {
+                                let _ = tokio::fs::copy(&cached, &dest).await;
+                                Ok((label, filename))
+                            }
+                            Err(e) => Err(format!("{label}: {e}")),
+                        }
+                    }
+                }
+                SuiteDownloadSpec::ModrinthSlug { label, slug } => {
+                    cb_c(CrossPlayProgressUpdate {
+                        completed: completed_c.load(Ordering::Relaxed),
+                        total,
+                        current_item: format!("Mencari versi terbaru {label}..."),
+                        speed_bps: speed_c.load(Ordering::Relaxed),
+                    });
+                    match resolve_modrinth_latest_version(&http_c, &slug, engine, &mc_ver_c).await {
+                        Ok((_ver, file)) => {
+                            let cached = cache_dir_c.join(&file.filename);
+                            let dest = addon_dir_c.join(&file.filename);
+                            if cached.exists() && tokio::fs::copy(&cached, &dest).await.is_ok() {
+                                Ok((label, file.filename))
+                            } else {
+                                let speed_inner = Arc::clone(&speed_c);
+                                let cb_inner = Arc::clone(&cb_c);
+                                let comp_inner = Arc::clone(&completed_c);
+                                let label_inner = label.clone();
+                                match http_c
+                                    .download_file_with_speed(
+                                        &file.url,
+                                        &cached,
+                                        None,
+                                        move |dl, tot, bps| {
+                                            speed_inner.store(bps, Ordering::Relaxed);
+                                            let size_info = match tot {
+                                                Some(t) if t > 0 => format!(
+                                                    " ({:.1}/{:.1} MB)",
+                                                    dl as f64 / 1_048_576.0,
+                                                    t as f64 / 1_048_576.0
+                                                ),
+                                                _ => format!(" ({:.1} MB)", dl as f64 / 1_048_576.0),
+                                            };
+                                            cb_inner(CrossPlayProgressUpdate {
+                                                completed: comp_inner.load(Ordering::Relaxed),
+                                                total,
+                                                current_item: format!(
+                                                    "Mengunduh {label_inner}{size_info}..."
+                                                ),
+                                                speed_bps: bps,
+                                            });
+                                        },
+                                    )
+                                    .await
+                                {
+                                    Ok(_) => {
+                                        let _ = tokio::fs::copy(&cached, &dest).await;
+                                        Ok((label, file.filename))
+                                    }
+                                    Err(e) => Err(format!("{label}: {e}")),
+                                }
+                            }
+                        }
+                        Err(e) => Err(format!("{label} dilewati ({e})")),
+                    }
+                }
+            };
+
+            let done_now = completed_c.fetch_add(1, Ordering::SeqCst) + 1;
+            match result {
+                Ok((label, filename)) => {
+                    cb_c(CrossPlayProgressUpdate {
+                        completed: done_now,
+                        total,
+                        current_item: format!("Selesai memasang {label} ({done_now}/{total})"),
+                        speed_bps: speed_c.load(Ordering::Relaxed),
+                    });
+                    Ok(filename)
+                }
+                Err(warn) => {
+                    cb_c(CrossPlayProgressUpdate {
+                        completed: done_now,
+                        total,
+                        current_item: format!("Selesai ({done_now}/{total})"),
+                        speed_bps: speed_c.load(Ordering::Relaxed),
+                    });
+                    Err(warn)
                 }
             }
-            Err(e) => warnings.push(format!("{label} skipped ({e})")),
+        });
+    }
+
+    let mut installed = Vec::new();
+    let mut warnings = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok(fname)) => installed.push(fname),
+            Ok(Err(w)) => warnings.push(w),
+            Err(e) => warnings.push(format!("Worker join error: {e}")),
         }
     }
 
@@ -131,6 +356,19 @@ where
         installed,
         warnings,
     })
+}
+
+fn is_fresh_cache(path: &PathBuf, max_age_secs: u64) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() == 0 {
+        return false;
+    }
+    meta.modified()
+        .ok()
+        .and_then(|m| m.elapsed().ok())
+        .is_some_and(|age| age.as_secs() < max_age_secs)
 }
 
 /// One-click curated performance/map plugin installer (Chunky, Distant Horizons, BlueMap, Squaremap).

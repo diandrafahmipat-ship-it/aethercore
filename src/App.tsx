@@ -4,6 +4,7 @@ import { useTauriEvents } from './hooks/useTauriEvents';
 import { useStudioStore } from './stores/useStudioStore';
 import { EmptyState } from './components/EmptyState';
 import { OnboardingTour } from './components/OnboardingTour';
+import { GlobalProgressOverlay } from './components/TaskProgressPanel';
 import { ToastStack } from './components/ToastStack';
 import { ServerSidebar } from './features/servers/ServerSidebar';
 import { ServerHeader } from './features/servers/ServerHeader';
@@ -80,6 +81,7 @@ export function App() {
 
       <NewServerWizard />
       <OnboardingTour />
+      <GlobalProgressOverlay />
       <ToastStack />
     </div>
   );

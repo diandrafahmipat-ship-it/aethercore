@@ -4,6 +4,7 @@ import { formatBytes, formatDuration, formatNumber } from '../components/format'
 import { StatusDot } from '../components/StatusDot';
 import { EmptyState } from '../components/EmptyState';
 import { OnboardingTour } from '../components/OnboardingTour';
+import { TaskProgressPanel } from '../components/TaskProgressPanel';
 import { NewServerWizard } from '../features/servers/NewServerWizard';
 import { useStudioStore } from '../stores/useStudioStore';
 
@@ -68,7 +69,7 @@ describe('Minimalist UI components', () => {
     expect(opened).toBe(true);
   });
 
-  it('walks through 3-step NewServerWizard with Universal Cross-Play enabled by default', () => {
+  it('walks through 3-step NewServerWizard with Universal Cross-Play and Non-Xbox/TLauncher enabled by default', () => {
     useStudioStore.setState({ wizardOpen: true, tourOpen: false });
     render(<NewServerWizard />);
 
@@ -80,6 +81,9 @@ describe('Minimalist UI components', () => {
     fireEvent.click(screen.getByText('Continue'));
     expect(
       screen.getByText('Universal Cross-Play Preset (Recommended)'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText('Izinkan Akun Non-Premium, TLauncher, Bajakan & Non-Xbox Bedrock'),
     ).toBeInTheDocument();
     expect(screen.getByText('Playit.gg Tunnel')).toBeInTheDocument();
 
@@ -106,5 +110,38 @@ describe('Minimalist UI components', () => {
     fireEvent.click(screen.getByText('Skip Semua Tutorial'));
     expect(useStudioStore.getState().tourOpen).toBe(false);
     expect(window.localStorage.getItem('aethercore_onboarding_done_v1')).toBe('true');
+  });
+
+  it('renders live percentage, speed, step roadmap, and next goal in TaskProgressPanel', () => {
+    render(
+      <TaskProgressPanel
+        progress={{
+          taskId: 'create-1',
+          serverId: 's1',
+          stage: 'Membuat Server "Aether"',
+          label: 'Mengunduh Core Engine (paper 26.3)...',
+          nextGoal: 'Berikutnya: Unduh paket Cross-Play secara paralel.',
+          currentStep: 1,
+          totalSteps: 4,
+          downloadedBytes: 25 * 1024 * 1024,
+          totalBytes: 50 * 1024 * 1024,
+          speedBps: 512 * 1024,
+          progressPct: 48,
+          steps: [
+            { title: '1. Unduh Core Engine', state: 'active', detail: '25.0 / 50.0 MB' },
+            { title: '2. Unduh Paket Cross-Play Paralel', state: 'pending', detail: null },
+          ],
+          done: false,
+        }}
+      />,
+    );
+
+    expect(screen.getByText('48%')).toBeInTheDocument();
+    expect(screen.getByText('Mengunduh Core Engine (paper 26.3)...')).toBeInTheDocument();
+    expect(
+      screen.getByText('Berikutnya: Unduh paket Cross-Play secara paralel.'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('512 KB/s')).toBeInTheDocument();
+    expect(screen.getByText('2. Unduh Paket Cross-Play Paralel')).toBeInTheDocument();
   });
 });

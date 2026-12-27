@@ -4,15 +4,38 @@ use crate::domain::backup::BackupProgressEvent;
 use crate::domain::server::ServerStatus;
 use crate::domain::telemetry::{ConsoleLogLine, HostTelemetry, ServerMetrics, TunnelStatus};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TaskStepState {
+    Pending,
+    Active,
+    Done,
+    Warning,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskStepStatus {
+    pub title: String,
+    pub state: TaskStepState,
+    pub detail: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadProgressEvent {
     pub task_id: String,
     pub server_id: Option<String>,
+    pub stage: String,
     pub label: String,
+    pub next_goal: String,
+    pub current_step: u32,
+    pub total_steps: u32,
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
+    pub speed_bps: u64,
     pub progress_pct: f32,
+    pub steps: Vec<TaskStepStatus>,
     pub done: bool,
 }
 

@@ -106,21 +106,29 @@ pub async fn resolve_modrinth_latest_version(
     engine: ServerEngine,
     mc_version: &str,
 ) -> DomainResult<(ModrinthVersion, ModrinthFile)> {
-    let loader = engine.modrinth_loader();
+    let loaders_json = if engine.supports_plugins() {
+        match engine {
+            ServerEngine::Folia => "[\"folia\",\"paper\",\"purpur\",\"spigot\",\"bukkit\"]".to_string(),
+            ServerEngine::Purpur => "[\"purpur\",\"paper\",\"spigot\",\"bukkit\"]".to_string(),
+            ServerEngine::Paper => "[\"paper\",\"purpur\",\"spigot\",\"bukkit\"]".to_string(),
+            _ => "[\"spigot\",\"bukkit\",\"paper\"]".to_string(),
+        }
+    } else {
+        format!("[\"{}\"]", engine.modrinth_loader())
+    };
+    let versions_json = format!("[\"{mc_version}\"]");
+
     let mut url = url::Url::parse(&format!(
         "https://api.modrinth.com/v2/project/{project_id_or_slug}/version"
     ))
     .map_err(|e| DomainError::Network(format!("Invalid Modrinth URL: {e}")))?;
-
-    let loaders_json = format!("[\"{loader}\"]");
-    let versions_json = format!("[\"{mc_version}\"]");
     url.query_pairs_mut()
         .append_pair("loaders", &loaders_json)
         .append_pair("game_versions", &versions_json);
 
     let mut versions: Vec<ModrinthVersion> = http.get_json(url.as_str()).await?;
 
-    // Fallback: relax exact MC version filter if plugin is version-agnostic (common on Paper/Spigot)
+    // Fallback: relax exact MC version filter if plugin is cross-version (e.g., ViaVersion / ViaBackwards / SkinsRestorer)
     if versions.is_empty() && engine.supports_plugins() {
         let mut fallback_url = url::Url::parse(&format!(
             "https://api.modrinth.com/v2/project/{project_id_or_slug}/version"
@@ -134,7 +142,8 @@ pub async fn resolve_modrinth_latest_version(
 
     let version = versions.into_iter().next().ok_or_else(|| {
         DomainError::NotFound(format!(
-            "No Modrinth version found for {project_id_or_slug} ({loader}, {mc_version})"
+            "No Modrinth version found for {project_id_or_slug} ({}, {mc_version})",
+            engine.modrinth_loader()
         ))
     })?;
 

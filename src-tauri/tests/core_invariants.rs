@@ -93,24 +93,37 @@ fn make_test_server(server_dir: &std::path::Path) -> ServerInstance {
 
 #[test]
 fn geyser_and_floodgate_yaml_patcher_syncs_ports_and_auth() {
+    // 1. Default universal non-Xbox/cracked mode: remote.auth-type MUST be `offline`
     let mut cfg = CrossPlayConfig {
         bedrock_port: 25579,
         floodgate_prefix: ".".to_string(),
         geyser_remote_mode: "auto".to_string(),
+        allow_cracked_bedrock: true,
+        online_mode: false,
         ..Default::default()
     };
 
     let geyser_yaml = patch_geyser_yaml("bedrock:\n  compression-level: 6\n", &cfg, 25565, true)
-        .expect("patch geyser auto mode");
+        .expect("patch geyser offline non-xbox mode");
     let parsed: serde_yaml::Value = serde_yaml::from_str(&geyser_yaml).unwrap();
 
     assert_eq!(parsed["bedrock"]["port"].as_u64(), Some(25579));
     assert_eq!(parsed["bedrock"]["compression-level"].as_u64(), Some(6));
     assert_eq!(parsed["remote"]["address"].as_str(), Some("auto"));
     assert_eq!(parsed["remote"]["port"].as_str(), Some("auto"));
-    assert_eq!(parsed["remote"]["auth-type"].as_str(), Some("floodgate"));
+    assert_eq!(parsed["remote"]["auth-type"].as_str(), Some("offline"));
+    assert_eq!(parsed["passthrough-motd"].as_bool(), Some(true));
 
-    // Explicit local-port mode
+    // 2. Xbox Live Floodgate mode (allow_cracked_bedrock = false)
+    cfg.allow_cracked_bedrock = false;
+    let fg_mode_yaml = patch_geyser_yaml("", &cfg, 25565, true).expect("patch geyser floodgate");
+    let parsed_fg_mode: serde_yaml::Value = serde_yaml::from_str(&fg_mode_yaml).unwrap();
+    assert_eq!(
+        parsed_fg_mode["remote"]["auth-type"].as_str(),
+        Some("floodgate")
+    );
+
+    // 3. Explicit local-port mode
     cfg.geyser_remote_mode = "local-port".to_string();
     let explicit_yaml = patch_geyser_yaml("", &cfg, 25569, true).expect("patch explicit");
     let parsed_explicit: serde_yaml::Value = serde_yaml::from_str(&explicit_yaml).unwrap();
@@ -120,7 +133,7 @@ fn geyser_and_floodgate_yaml_patcher_syncs_ports_and_auth() {
     );
     assert_eq!(parsed_explicit["remote"]["port"].as_u64(), Some(25569));
 
-    // Floodgate config
+    // 4. Floodgate config
     cfg.floodgate_prefix = "BE_".to_string();
     let fg_yaml = patch_floodgate_yaml("", &cfg).expect("patch floodgate");
     let parsed_fg: serde_yaml::Value = serde_yaml::from_str(&fg_yaml).unwrap();

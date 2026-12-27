@@ -225,7 +225,7 @@ pub async fn provision_temurin_jdk<F>(
     on_progress: F,
 ) -> DomainResult<JavaRuntimeInfo>
 where
-    F: FnMut(u64, Option<u64>),
+    F: FnMut(u64, Option<u64>, u64),
 {
     if major_version != 21 && major_version != 22 && major_version != 17 {
         return Err(DomainError::Validation(format!(
@@ -248,7 +248,7 @@ where
 
     tokio::fs::create_dir_all(runtimes_dir).await?;
     let archive_path = runtimes_dir.join(&asset.binary.package.name);
-    http.download_file(
+    http.download_file_with_speed(
         &asset.binary.package.link,
         &archive_path,
         Some(&asset.binary.package.checksum),

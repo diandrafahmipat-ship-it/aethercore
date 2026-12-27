@@ -62,6 +62,7 @@ interface StudioState {
   setHostTelemetry: (telemetry: HostTelemetry) => void;
   applyServerMetrics: (metrics: ServerMetrics) => void;
   setDownloadProgress: (ev: DownloadProgressEvent) => void;
+  clearDownloadProgress: () => void;
   setBackupProgress: (ev: BackupProgressEvent) => void;
   setTunnelStatus: (status: TunnelStatus) => void;
   applyPendingChangesCount: (serverId: string, count: number) => void;
@@ -216,6 +217,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   setDownloadProgress: (ev) =>
     set({ activeDownload: ev.done ? null : ev }),
+
+  clearDownloadProgress: () => set({ activeDownload: null }),
 
   setBackupProgress: (ev) =>
     set((state) => ({

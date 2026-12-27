@@ -5,7 +5,7 @@ Coordinates all AetherCore use cases: server CRUD & provisioning, JVM lifecycle 
 
 ## 2. Public Interface / Exports
 - `app_service::AppService` — Main facade holding repositories, runners, tunnels, anti-sleep, logs, and orchestrating all user & background workflows.
-- `events::{EventSink, NoopEventSink, DownloadProgressEvent, ServerStatusEvent, PendingChangesEvent, ThermalAlertEvent}` — Presentation-agnostic event bus port.
+- `events::{EventSink, NoopEventSink, TaskStepState, TaskStepStatus, DownloadProgressEvent, ServerStatusEvent, PendingChangesEvent, ThermalAlertEvent}` — Presentation-agnostic event bus port with multi-step progress roadmaps, download speed, and next-goal context.
 - `backup_service::{HotBackupConsole, SaveOnGuard, run_hot_backup_protocol, perform_backup, prune_local_backups, upload_backup_record_to_gdrive, restore_archive_into_server}` — Atomic hot-backup state machine and restore pipeline.
 - `staging_service::{queue_or_apply_file_install, queue_or_apply_toggle, queue_or_apply_remove, apply_all_staged_operations}` — Hot-staging queue and Safe Restart swapper.
 - `world_service::{list_worlds, create_world, reset_dimension, import_world, export_world}` — World scanning, creation, import/export, and dimension resets.

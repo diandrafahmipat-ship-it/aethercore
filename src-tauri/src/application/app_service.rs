@@ -12,7 +12,8 @@ use crate::application::backup_service::{
     backups_dir_for, perform_backup, restore_archive_into_server, upload_backup_record_to_gdrive,
 };
 use crate::application::events::{
-    DownloadProgressEvent, EventSink, PendingChangesEvent, ServerStatusEvent, ThermalAlertEvent,
+    DownloadProgressEvent, EventSink, PendingChangesEvent, ServerStatusEvent, TaskStepState,
+    TaskStepStatus, ThermalAlertEvent,
 };
 use crate::application::staging_service::{
     addon_dir_for, apply_all_staged_operations, queue_or_apply_file_install,
@@ -467,23 +468,83 @@ impl AppService {
     pub async fn provision_java(&self, major_version: u32) -> DomainResult<JavaRuntimeInfo> {
         let task_id = format!("jdk-{major_version}");
         let events = Arc::clone(&self.events);
-        let label = format!("Eclipse Temurin JDK {major_version}");
+        let stage = format!("Java Runtime (Temurin JDK {major_version})");
+        let label = format!("Mengunduh Eclipse Temurin JDK {major_version}...");
+
+        self.events.emit_download_progress(DownloadProgressEvent {
+            task_id: task_id.clone(),
+            server_id: None,
+            stage: stage.clone(),
+            label: format!("Mencari rilis terbaru Adoptium Temurin JDK {major_version}..."),
+            next_goal: "Berikutnya: Unduh, verifikasi SHA256, dan ekstrak JDK ke direktori internal."
+                .into(),
+            current_step: 1,
+            total_steps: 3,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            speed_bps: 0,
+            progress_pct: 5.0,
+            steps: vec![
+                TaskStepStatus {
+                    title: "Cek API Adoptium (Temurin)".into(),
+                    state: TaskStepState::Active,
+                    detail: Some(format!("JDK {major_version}")),
+                },
+                TaskStepStatus {
+                    title: "Unduh & Verifikasi SHA256".into(),
+                    state: TaskStepState::Pending,
+                    detail: None,
+                },
+                TaskStepStatus {
+                    title: "Ekstrak Runtime Java".into(),
+                    state: TaskStepState::Pending,
+                    detail: None,
+                },
+            ],
+            done: false,
+        });
+
+        let task_id_c = task_id.clone();
+        let stage_c = stage.clone();
+        let label_c = label.clone();
         let info = provision_temurin_jdk(
             &self.http,
             &self.runtimes_dir(),
             major_version,
-            move |downloaded, total| {
+            move |downloaded, total, speed_bps| {
                 let pct = total
                     .filter(|&t| t > 0)
-                    .map(|t| (downloaded as f32 / t as f32) * 100.0)
-                    .unwrap_or(0.0);
+                    .map(|t| 10.0 + (downloaded as f32 / t as f32) * 75.0)
+                    .unwrap_or(25.0);
                 events.emit_download_progress(DownloadProgressEvent {
-                    task_id: task_id.clone(),
+                    task_id: task_id_c.clone(),
                     server_id: None,
-                    label: label.clone(),
+                    stage: stage_c.clone(),
+                    label: label_c.clone(),
+                    next_goal: "Berikutnya: Verifikasi SHA256 & ekstrak runtime Java agar server bisa langsung dijalankan.".into(),
+                    current_step: 2,
+                    total_steps: 3,
                     downloaded_bytes: downloaded,
                     total_bytes: total,
+                    speed_bps,
                     progress_pct: pct,
+                    steps: vec![
+                        TaskStepStatus {
+                            title: "Cek API Adoptium (Temurin)".into(),
+                            state: TaskStepState::Done,
+                            detail: None,
+                        },
+                        TaskStepStatus {
+                            title: "Unduh & Verifikasi SHA256".into(),
+                            state: TaskStepState::Active,
+                            detail: Some(format!("{:.1} MB", downloaded as f64 / 1_048_576.0)),
+                        },
+                        TaskStepStatus {
+                            title: "Ekstrak Runtime Java".into(),
+                            state: TaskStepState::Pending,
+                            detail: None,
+                        },
+                    ],
                     done: false,
                 });
             },
@@ -491,12 +552,34 @@ impl AppService {
         .await?;
 
         self.events.emit_download_progress(DownloadProgressEvent {
-            task_id: format!("jdk-{major_version}"),
+            task_id,
             server_id: None,
-            label: format!("Eclipse Temurin JDK {major_version} ready"),
+            stage,
+            label: format!("Eclipse Temurin JDK {major_version} siap digunakan!"),
+            next_goal: "Runtime Java siap dipakai untuk menjalankan server Minecraft.".into(),
+            current_step: 3,
+            total_steps: 3,
             downloaded_bytes: 0,
             total_bytes: None,
+            speed_bps: 0,
             progress_pct: 100.0,
+            steps: vec![
+                TaskStepStatus {
+                    title: "Cek API Adoptium (Temurin)".into(),
+                    state: TaskStepState::Done,
+                    detail: None,
+                },
+                TaskStepStatus {
+                    title: "Unduh & Verifikasi SHA256".into(),
+                    state: TaskStepState::Done,
+                    detail: None,
+                },
+                TaskStepStatus {
+                    title: "Ekstrak Runtime Java".into(),
+                    state: TaskStepState::Done,
+                    detail: Some(info.version_raw.clone()),
+                },
+            ],
             done: true,
         });
         Ok(info)
@@ -574,60 +657,199 @@ impl AppService {
 
         let server_id = Uuid::new_v4().to_string();
         let task_id = format!("create-{server_id}");
+        let total_steps: u32 = if req.crossplay.enabled { 4 } else { 3 };
+        let engine_title = format!("Core Engine ({} {})", req.engine.as_str(), req.minecraft_version);
+        let stage_name = format!("Membuat Server \"{}\"", req.name.trim());
+        let crossplay_enabled = req.crossplay.enabled;
 
-        // 1. Resolve & download engine server jar
+        // Step 1a: Resolve engine artifact metadata
+        self.events.emit_download_progress(DownloadProgressEvent {
+            task_id: task_id.clone(),
+            server_id: Some(server_id.clone()),
+            stage: stage_name.clone(),
+            label: format!("Mencari build terbaru {engine_title}..."),
+            next_goal: if crossplay_enabled {
+                "Berikutnya: Unduh file core engine, lalu unduh seluruh plugin Cross-Play secara paralel.".into()
+            } else {
+                "Berikutnya: Unduh core engine lalu tulis konfigurasi server.".into()
+            },
+            current_step: 1,
+            total_steps,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            speed_bps: 0,
+            progress_pct: 3.0,
+            steps: make_create_server_steps(
+                &engine_title,
+                crossplay_enabled,
+                [
+                    (TaskStepState::Active, Some("Menghubungi API resmi...".into())),
+                    (TaskStepState::Pending, None),
+                    (TaskStepState::Pending, None),
+                    (TaskStepState::Pending, None),
+                ],
+            ),
+            done: false,
+        });
+
         let artifact =
             resolve_engine_artifact(&self.http, req.engine, &req.minecraft_version).await?;
+
+        // Step 1b: Download engine jar (with local cache reuse & throttled speed reporting)
         let events_c = Arc::clone(&self.events);
         let sid_c = server_id.clone();
-        let label = format!("Downloading {} {}", req.engine.as_str(), req.minecraft_version);
         let task_id_c = task_id.clone();
+        let stage_c = stage_name.clone();
+        let engine_title_c = engine_title.clone();
+        let engine_weight: f32 = if crossplay_enabled { 52.0 } else { 80.0 };
+        let engine_cache = self.app_data_dir.join("cache").join("engines");
 
-        download_engine_artifact(&self.http, &artifact, &server_dir, move |dl, total| {
-            let pct = total
-                .filter(|&t| t > 0)
-                .map(|t| (dl as f32 / t as f32) * 70.0)
-                .unwrap_or(20.0);
-            events_c.emit_download_progress(DownloadProgressEvent {
-                task_id: task_id_c.clone(),
-                server_id: Some(sid_c.clone()),
-                label: label.clone(),
-                downloaded_bytes: dl,
-                total_bytes: total,
-                progress_pct: pct,
-                done: false,
-            });
-        })
+        download_engine_artifact(
+            &self.http,
+            &artifact,
+            &server_dir,
+            &engine_cache,
+            move |dl, total, speed_bps| {
+                let frac = total
+                    .filter(|&t| t > 0)
+                    .map(|t| (dl as f32 / t as f32).clamp(0.0, 1.0))
+                    .unwrap_or(0.2);
+                let pct = 5.0 + frac * engine_weight;
+                let detail = match total {
+                    Some(t) if t > 0 => Some(format!(
+                        "{:.1} / {:.1} MB",
+                        dl as f64 / 1_048_576.0,
+                        t as f64 / 1_048_576.0
+                    )),
+                    _ => Some(format!("{:.1} MB", dl as f64 / 1_048_576.0)),
+                };
+                events_c.emit_download_progress(DownloadProgressEvent {
+                    task_id: task_id_c.clone(),
+                    server_id: Some(sid_c.clone()),
+                    stage: stage_c.clone(),
+                    label: format!("Mengunduh {engine_title_c}..."),
+                    next_goal: if crossplay_enabled {
+                        "Berikutnya: Unduh paket Cross-Play (GeyserMC, Floodgate, ViaVersion, SkinsRestorer, Chunky) secara paralel.".into()
+                    } else {
+                        "Berikutnya: Tulis server.properties, EULA, dan optimasi Paper.".into()
+                    },
+                    current_step: 1,
+                    total_steps,
+                    downloaded_bytes: dl,
+                    total_bytes: total,
+                    speed_bps,
+                    progress_pct: pct,
+                    steps: make_create_server_steps(
+                        &engine_title_c,
+                        crossplay_enabled,
+                        [
+                            (TaskStepState::Active, detail),
+                            (TaskStepState::Pending, None),
+                            (TaskStepState::Pending, None),
+                            (TaskStepState::Pending, None),
+                        ],
+                    ),
+                    done: false,
+                });
+            },
+        )
         .await?;
 
-        // 2. Write EULA
+        // Write EULA
         write_eula(&server_dir, true)?;
 
-        // 3. Install Universal Cross-Play stack if enabled
+        // Step 2: Install Universal Cross-Play stack concurrently (up to 4 parallel downloads + cache reuse)
+        let mut crossplay_summary: Option<String> = None;
         if req.crossplay.enabled {
             let events_c = Arc::clone(&self.events);
             let sid_c = server_id.clone();
             let task_id_c = task_id.clone();
-            let _outcome = install_crossplay_suite(
+            let stage_c = stage_name.clone();
+            let engine_title_c = engine_title.clone();
+            let engine_build_c = artifact.build_label.clone();
+            let crossplay_cache = self.app_data_dir.join("cache").join("crossplay");
+
+            let outcome = install_crossplay_suite(
                 &self.http,
                 &server_dir,
+                &crossplay_cache,
                 req.engine,
                 &req.minecraft_version,
                 &req.crossplay,
-                move |msg| {
+                move |upd| {
+                    let frac = if upd.total > 0 {
+                        (upd.completed as f32 / upd.total as f32).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let pct = 57.0 + frac * 33.0;
                     events_c.emit_download_progress(DownloadProgressEvent {
                         task_id: task_id_c.clone(),
                         server_id: Some(sid_c.clone()),
-                        label: msg,
+                        stage: stage_c.clone(),
+                        label: upd.current_item.clone(),
+                        next_goal: "Berikutnya: Sinkronkan konfigurasi GeyserMC (non-Xbox/offline), Floodgate, server.properties, dan thread chunk.".into(),
+                        current_step: 2,
+                        total_steps,
                         downloaded_bytes: 0,
                         total_bytes: None,
-                        progress_pct: 85.0,
+                        speed_bps: upd.speed_bps,
+                        progress_pct: pct,
+                        steps: make_create_server_steps(
+                            &engine_title_c,
+                            crossplay_enabled,
+                            [
+                                (TaskStepState::Done, Some(engine_build_c.clone())),
+                                (
+                                    TaskStepState::Active,
+                                    Some(format!("{}/{} plugin selesai", upd.completed, upd.total)),
+                                ),
+                                (TaskStepState::Pending, None),
+                                (TaskStepState::Pending, None),
+                            ],
+                        ),
                         done: false,
                     });
                 },
             )
             .await?;
+
+            crossplay_summary = Some(if outcome.warnings.is_empty() {
+                format!("{} plugin terpasang", outcome.installed.len())
+            } else {
+                format!(
+                    "{} terpasang ({} dilewati)",
+                    outcome.installed.len(),
+                    outcome.warnings.len()
+                )
+            });
         }
+
+        // Step 3: Write & synchronize all server configs (Cross-Play, Non-Premium/Non-Xbox, Paper chunks)
+        self.events.emit_download_progress(DownloadProgressEvent {
+            task_id: task_id.clone(),
+            server_id: Some(server_id.clone()),
+            stage: stage_name.clone(),
+            label: "Menyinkronkan server.properties, GeyserMC, Floodgate & Paper chunk threads...".into(),
+            next_goal: "Berikutnya: Simpan server ke database AetherCore dan buka dashboard siap Start!".into(),
+            current_step: if crossplay_enabled { 3 } else { 2 },
+            total_steps,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            speed_bps: 0,
+            progress_pct: 94.0,
+            steps: make_create_server_steps(
+                &engine_title,
+                crossplay_enabled,
+                [
+                    (TaskStepState::Done, Some(artifact.build_label.clone())),
+                    (TaskStepState::Done, crossplay_summary.clone()),
+                    (TaskStepState::Active, Some("Sync YAML & properties".into())),
+                    (TaskStepState::Pending, None),
+                ],
+            ),
+            done: false,
+        });
 
         let now = Utc::now();
         let mut net = crate::domain::server::NetworkConfig {
@@ -647,7 +869,7 @@ impl AppService {
             slug,
             engine: req.engine,
             minecraft_version: req.minecraft_version,
-            engine_build: Some(artifact.build_label),
+            engine_build: Some(artifact.build_label.clone()),
             server_dir: server_dir.to_string_lossy().into_owned(),
             jar_filename: artifact.filename,
             active_world: "world".to_string(),
@@ -672,13 +894,29 @@ impl AppService {
         sync_all_server_configs(&instance, cpu_cores)?;
         self.repo.upsert_server(&instance)?;
 
+        // Step 4: Completed
         self.events.emit_download_progress(DownloadProgressEvent {
             task_id,
             server_id: Some(server_id),
-            label: "Server ready".to_string(),
+            stage: stage_name,
+            label: "Server berhasil dibuat dan siap dijalankan!".into(),
+            next_goal: "Klik tombol Start di header atas untuk menyalakan server & Playit.gg tunnel.".into(),
+            current_step: total_steps,
+            total_steps,
             downloaded_bytes: 0,
             total_bytes: None,
+            speed_bps: 0,
             progress_pct: 100.0,
+            steps: make_create_server_steps(
+                &engine_title,
+                crossplay_enabled,
+                [
+                    (TaskStepState::Done, Some(artifact.build_label)),
+                    (TaskStepState::Done, crossplay_summary),
+                    (TaskStepState::Done, Some("Offline/Non-Xbox & Cross-Play aktif".into())),
+                    (TaskStepState::Done, Some("Siap Start".into())),
+                ],
+            ),
             done: true,
         });
 
@@ -1036,7 +1274,58 @@ impl AppService {
                 if let Some(existing) = self.tunnels.read().await.get(&server.id) {
                     return Ok(existing.status.read().await.clone());
                 }
-                let bin = ensure_playit_binary(&self.http, &self.bin_dir(), |_, _| {}).await?;
+                let playit_task = format!("playit-{}", server.id);
+                let events_dl = Arc::clone(&self.events);
+                let sid_dl = server.id.clone();
+                let playit_task_c = playit_task.clone();
+                let bin = ensure_playit_binary(&self.http, &self.bin_dir(), move |dl, total, speed_bps| {
+                    let pct = total
+                        .filter(|&t| t > 0)
+                        .map(|t| (dl as f32 / t as f32) * 100.0)
+                        .unwrap_or(40.0);
+                    events_dl.emit_download_progress(DownloadProgressEvent {
+                        task_id: playit_task_c.clone(),
+                        server_id: Some(sid_dl.clone()),
+                        stage: "Playit.gg Public Tunnel".into(),
+                        label: "Mengunduh binary agen Playit.gg (TCP + UDP)...".into(),
+                        next_goal: "Berikutnya: Menyalakan tunnel publik & menampilkan Claim Link pertama kali.".into(),
+                        current_step: 1,
+                        total_steps: 2,
+                        downloaded_bytes: dl,
+                        total_bytes: total,
+                        speed_bps,
+                        progress_pct: pct,
+                        steps: vec![
+                            TaskStepStatus {
+                                title: "Unduh Binary Playit.gg".into(),
+                                state: TaskStepState::Active,
+                                detail: Some(format!("{:.1} MB", dl as f64 / 1_048_576.0)),
+                            },
+                            TaskStepStatus {
+                                title: "Jalankan Agen Tunnel TCP & UDP".into(),
+                                state: TaskStepState::Pending,
+                                detail: None,
+                            },
+                        ],
+                        done: false,
+                    });
+                })
+                .await?;
+                self.events.emit_download_progress(DownloadProgressEvent {
+                    task_id: playit_task,
+                    server_id: Some(server.id.clone()),
+                    stage: "Playit.gg Public Tunnel".into(),
+                    label: "Playit.gg siap dijalankan!".into(),
+                    next_goal: "Tunnel publik mulai aktif.".into(),
+                    current_step: 2,
+                    total_steps: 2,
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    speed_bps: 0,
+                    progress_pct: 100.0,
+                    steps: vec![],
+                    done: true,
+                });
                 let secret_path = Path::new(&server.server_dir)
                     .join(".aethercore")
                     .join("playit.toml");
@@ -1279,6 +1568,39 @@ impl AppService {
         let temp_dir = self.app_data_dir.join("cache").join("addon_dl");
         tokio::fs::create_dir_all(&temp_dir).await?;
 
+        let task_id = format!("addon-{project_id}");
+        let stage = format!("Memasang {title}");
+        self.events.emit_download_progress(DownloadProgressEvent {
+            task_id: task_id.clone(),
+            server_id: Some(server_id.to_string()),
+            stage: stage.clone(),
+            label: format!("Mencari versi kompatibel {title}..."),
+            next_goal: if is_running {
+                "Berikutnya: Unduh .jar lalu masukkan ke Staging Queue aman (Apply on Safe Restart).".into()
+            } else {
+                "Berikutnya: Unduh .jar langsung ke folder plugins/mods server.".into()
+            },
+            current_step: 1,
+            total_steps: 2,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            speed_bps: 0,
+            progress_pct: 15.0,
+            steps: vec![
+                TaskStepStatus {
+                    title: format!("Cari rilis {title}"),
+                    state: TaskStepState::Active,
+                    detail: None,
+                },
+                TaskStepStatus {
+                    title: "Unduh & Pasang File .jar".into(),
+                    state: TaskStepState::Pending,
+                    detail: None,
+                },
+            ],
+            done: false,
+        });
+
         let mut any_staged = false;
 
         match source {
@@ -1293,8 +1615,44 @@ impl AppService {
 
                 let safe_name = sanitize_filename(&file.filename)?;
                 let tmp_path = temp_dir.join(&safe_name);
+                let events_c = Arc::clone(&self.events);
+                let tid_c = task_id.clone();
+                let stg_c = stage.clone();
+                let sid_c = server_id.to_string();
+                let title_c = title.to_string();
                 self.http
-                    .download_file(&file.url, &tmp_path, None, |_, _| {})
+                    .download_file_with_speed(&file.url, &tmp_path, None, move |dl, total, speed_bps| {
+                        let pct = total
+                            .filter(|&t| t > 0)
+                            .map(|t| 20.0 + (dl as f32 / t as f32) * 75.0)
+                            .unwrap_or(60.0);
+                        events_c.emit_download_progress(DownloadProgressEvent {
+                            task_id: tid_c.clone(),
+                            server_id: Some(sid_c.clone()),
+                            stage: stg_c.clone(),
+                            label: format!("Mengunduh {title_c}..."),
+                            next_goal: "Berikutnya: Cek dependensi & pasang file .jar.".into(),
+                            current_step: 2,
+                            total_steps: 2,
+                            downloaded_bytes: dl,
+                            total_bytes: total,
+                            speed_bps,
+                            progress_pct: pct,
+                            steps: vec![
+                                TaskStepStatus {
+                                    title: format!("Cari rilis {title_c}"),
+                                    state: TaskStepState::Done,
+                                    detail: None,
+                                },
+                                TaskStepStatus {
+                                    title: "Unduh & Pasang File .jar".into(),
+                                    state: TaskStepState::Active,
+                                    detail: Some(format!("{:.1} MB", dl as f64 / 1_048_576.0)),
+                                },
+                            ],
+                            done: false,
+                        });
+                    })
                     .await?;
 
                 let staged = queue_or_apply_file_install(
@@ -1352,12 +1710,48 @@ impl AppService {
                 let artifact = resolve_hangar_latest(&self.http, project_id).await?;
                 let safe_name = sanitize_filename(&artifact.filename)?;
                 let tmp_path = temp_dir.join(&safe_name);
+                let events_c = Arc::clone(&self.events);
+                let tid_c = task_id.clone();
+                let stg_c = stage.clone();
+                let sid_c = server_id.to_string();
+                let title_c = title.to_string();
                 self.http
-                    .download_file(
+                    .download_file_with_speed(
                         &artifact.download_url,
                         &tmp_path,
                         artifact.sha256.as_deref(),
-                        |_, _| {},
+                        move |dl, total, speed_bps| {
+                            let pct = total
+                                .filter(|&t| t > 0)
+                                .map(|t| 20.0 + (dl as f32 / t as f32) * 75.0)
+                                .unwrap_or(60.0);
+                            events_c.emit_download_progress(DownloadProgressEvent {
+                                task_id: tid_c.clone(),
+                                server_id: Some(sid_c.clone()),
+                                stage: stg_c.clone(),
+                                label: format!("Mengunduh {title_c} (Hangar)..."),
+                                next_goal: "Berikutnya: Pasang file .jar ke folder plugins.".into(),
+                                current_step: 2,
+                                total_steps: 2,
+                                downloaded_bytes: dl,
+                                total_bytes: total,
+                                speed_bps,
+                                progress_pct: pct,
+                                steps: vec![
+                                    TaskStepStatus {
+                                        title: format!("Cari rilis {title_c}"),
+                                        state: TaskStepState::Done,
+                                        detail: None,
+                                    },
+                                    TaskStepStatus {
+                                        title: "Unduh & Pasang File .jar".into(),
+                                        state: TaskStepState::Active,
+                                        detail: Some(format!("{:.1} MB", dl as f64 / 1_048_576.0)),
+                                    },
+                                ],
+                                done: false,
+                            });
+                        },
                     )
                     .await?;
                 any_staged = queue_or_apply_file_install(
@@ -1376,6 +1770,26 @@ impl AppService {
                 ))
             }
         }
+
+        self.events.emit_download_progress(DownloadProgressEvent {
+            task_id,
+            server_id: Some(server_id.to_string()),
+            stage,
+            label: format!("{title} selesai dipasang!"),
+            next_goal: if any_staged {
+                "Klik Apply on Safe Restart di header atas untuk mengaktifkan.".into()
+            } else {
+                "Siap digunakan saat server berjalan.".into()
+            },
+            current_step: 2,
+            total_steps: 2,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            speed_bps: 0,
+            progress_pct: 100.0,
+            steps: vec![],
+            done: true,
+        });
 
         if any_staged {
             let count = self.repo.list_staged(server_id)?.len();
@@ -2008,3 +2422,46 @@ fn copy_server_tree(src: &Path, dst: &Path) -> DomainResult<()> {
     }
     Ok(())
 }
+
+fn make_create_server_steps(
+    engine_title: &str,
+    crossplay_enabled: bool,
+    states: [(TaskStepState, Option<String>); 4],
+) -> Vec<TaskStepStatus> {
+    let [(s1, d1), (s2, d2), (s3, d3), (s4, d4)] = states;
+    let mut list = vec![TaskStepStatus {
+        title: format!("1. Unduh {engine_title}"),
+        state: s1,
+        detail: d1,
+    }];
+    if crossplay_enabled {
+        list.push(TaskStepStatus {
+            title: "2. Unduh Paket Cross-Play Paralel (Geyser, ViaVersion, Skins, Chunky)".into(),
+            state: s2,
+            detail: d2,
+        });
+        list.push(TaskStepStatus {
+            title: "3. Konfigurasi Multi-Versi & Non-Premium / Non-Xbox".into(),
+            state: s3,
+            detail: d3,
+        });
+        list.push(TaskStepStatus {
+            title: "4. Simpan Server & Siap Dimainkan".into(),
+            state: s4,
+            detail: d4,
+        });
+    } else {
+        list.push(TaskStepStatus {
+            title: "2. Sinkronisasi Konfigurasi Server & EULA".into(),
+            state: s3,
+            detail: d3,
+        });
+        list.push(TaskStepStatus {
+            title: "3. Simpan Server & Siap Dimainkan".into(),
+            state: s4,
+            detail: d4,
+        });
+    }
+    list
+}
+

@@ -57,7 +57,7 @@ pub async fn ensure_playit_binary<F>(
     on_progress: F,
 ) -> DomainResult<PathBuf>
 where
-    F: FnMut(u64, Option<u64>),
+    F: FnMut(u64, Option<u64>, u64),
 {
     let dest = playit_binary_path(bin_dir);
     if dest.exists() {
@@ -79,7 +79,7 @@ where
             ))
         })?;
 
-    http.download_file(&asset.browser_download_url, &dest, None, on_progress)
+    http.download_file_with_speed(&asset.browser_download_url, &dest, None, on_progress)
         .await?;
 
     #[cfg(unix)]

@@ -110,6 +110,7 @@ pub fn sync_server_properties(server: &ServerInstance) -> DomainResult<()> {
         "network-compression-threshold".into(),
         server.crossplay.network_compression_threshold.to_string(),
     );
+    updates.insert("prevent-proxy-connections".into(), "false".into());
     updates.insert("enable-status".into(), "true".into());
     updates.insert("sync-chunk-writes".into(), "false".into());
 
@@ -170,7 +171,7 @@ fn get_or_insert_mapping<'a>(map: &'a mut Mapping, key: &str) -> &'a mut Mapping
 }
 
 /// Patches GeyserMC YAML content with synchronized Bedrock port, remote address/port topology,
-/// and Floodgate authentication so Bedrock clients never fail handshake.
+/// and auth-type (`offline` for non-Xbox/cracked Bedrock + Xbox Bedrock, or `floodgate` for Xbox-only).
 pub fn patch_geyser_yaml(
     existing_yaml: &str,
     crossplay: &CrossPlayConfig,
@@ -227,7 +228,12 @@ pub fn patch_geyser_yaml(
             );
         }
 
-        let auth_type = if crossplay.install_floodgate {
+        // Critical: when `allow_cracked_bedrock` is enabled (default), use `offline` auth-type
+        // so Mobile/PC Bedrock players WITHOUT an Xbox/Microsoft account (and Xbox players too)
+        // can join seamlessly alongside TLauncher/cracked Java & Rust clients.
+        let auth_type = if crossplay.allow_cracked_bedrock && !crossplay.online_mode {
+            "offline"
+        } else if crossplay.install_floodgate {
             "floodgate"
         } else if crossplay.online_mode {
             "online"
@@ -243,6 +249,22 @@ pub fn patch_geyser_yaml(
     root_map.insert(
         Value::String("floodgate-key-file".into()),
         Value::String("key.pem".into()),
+    );
+    root_map.insert(
+        Value::String("passthrough-motd".into()),
+        Value::Bool(true),
+    );
+    root_map.insert(
+        Value::String("passthrough-player-counts".into()),
+        Value::Bool(true),
+    );
+    root_map.insert(
+        Value::String("forward-player-ping".into()),
+        Value::Bool(true),
+    );
+    root_map.insert(
+        Value::String("above-bedrock-nether-building".into()),
+        Value::Bool(true),
     );
     root_map.insert(
         Value::String("allow-third-party-capes".into()),

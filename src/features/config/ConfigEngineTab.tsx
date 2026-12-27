@@ -299,14 +299,37 @@ export function ConfigEngineTab({ server }: ConfigEngineTabProps) {
           </label>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-1">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
+          <Toggle
+            checked={draft.crossplay.allowCrackedBedrock}
+            onChange={(v) =>
+              setDraft({
+                ...draft,
+                crossplay: {
+                  ...draft.crossplay,
+                  allowCrackedBedrock: v,
+                  onlineMode: v ? false : draft.crossplay.onlineMode,
+                  enforceSecureProfile: v ? false : draft.crossplay.enforceSecureProfile,
+                },
+              })
+            }
+            label="Izinkan Bedrock Non-Xbox & Akun Bajakan (Offline Geyser)"
+            description="Wajib ON agar pemain Minecraft HP bajakan (tanpa login Xbox) & TLauncher dapat langsung masuk."
+          />
           <Toggle
             checked={draft.crossplay.onlineMode}
             onChange={(v) =>
-              setDraft({ ...draft, crossplay: { ...draft.crossplay, onlineMode: v } })
+              setDraft({
+                ...draft,
+                crossplay: {
+                  ...draft.crossplay,
+                  onlineMode: v,
+                  allowCrackedBedrock: v ? false : draft.crossplay.allowCrackedBedrock,
+                },
+              })
             }
-            label="Online Mode (Mojang Auth)"
-            description="Disable for non-premium or third-party Rust clients (e.g., Horizon)."
+            label="Online Mode (Wajib Akun Asli Mojang)"
+            description="Matikan (OFF) untuk mengizinkan TLauncher, akun non-premium, dan klien Rust (Horizon)."
           />
           <Toggle
             checked={draft.crossplay.enforceSecureProfile}
@@ -317,13 +340,13 @@ export function ConfigEngineTab({ server }: ConfigEngineTabProps) {
               })
             }
             label="Enforce Secure Chat Profile"
-            description="Keep OFF to prevent Bedrock & Rust client chat/join kicks."
+            description="Tetap OFF untuk mencegah kick chat/join pada TLauncher, Bedrock & klien Rust."
           />
           <Toggle
             checked={draft.whitelistEnabled}
             onChange={(v) => setDraft({ ...draft, whitelistEnabled: v })}
             label="Server Whitelist"
-            description="Restrict server entry to approved usernames only."
+            description="Batasi masuk server hanya untuk username yang didaftarkan."
           />
         </div>
       </section>

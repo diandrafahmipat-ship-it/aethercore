@@ -56,11 +56,13 @@ export interface CrossPlayConfig {
   installSkinsRestorer: boolean;
   installChunky: boolean;
   installDistantHorizons: boolean;
+  installAuthme: boolean;
   bedrockPort: number;
   floodgatePrefix: string;
   geyserRemoteMode: string;
   rustClientCompat: boolean;
   onlineMode: boolean;
+  allowCrackedBedrock: boolean;
   enforceSecureProfile: boolean;
   networkCompressionThreshold: number;
 }
@@ -341,13 +343,27 @@ export interface RamRecommendation {
   safeMaxMb: number;
 }
 
+export type TaskStepState = 'pending' | 'active' | 'done' | 'warning';
+
+export interface TaskStepStatus {
+  title: string;
+  state: TaskStepState;
+  detail: string | null;
+}
+
 export interface DownloadProgressEvent {
   taskId: string;
   serverId: string | null;
+  stage: string;
   label: string;
+  nextGoal: string;
+  currentStep: number;
+  totalSteps: number;
   downloadedBytes: number;
   totalBytes: number | null;
+  speedBps: number;
   progressPct: number;
+  steps: TaskStepStatus[];
   done: boolean;
 }
 

@@ -22,14 +22,16 @@ AetherCore automatically patches Geyser's `config.yml` to prevent handshake fail
 - `bedrock.clone-remote-port`: `false` (explicit port control).
 - `remote.address`: `auto` when running in Paper/Purpur/Spigot plugin mode with Floodgate, or `127.0.0.1` in explicit mode.
 - `remote.port`: `auto` in plugin auto-mode, or synced numeric Java TCP port in explicit mode.
-- `remote.auth-type`: `floodgate` when Floodgate is enabled.
+- `remote.auth-type`: `offline` by default when `allowCrackedBedrock` is enabled and `onlineMode` is disabled (allows **non-Xbox/cracked Bedrock mobile/PC**, **Xbox Bedrock**, **TLauncher/non-premium Java**, and **Rust clients** in one world), or `floodgate` when Xbox Live verification is explicitly required.
 - `floodgate/config.yml` -> `username-prefix`: `.` (customizable in **Config & Engine**).
 
-### Third-Party & Rust Client Compatibility (e.g., Horizon)
-To prevent false-positive disconnects on standard protocol clients:
-- `enforce-secure-profile=false` (prevents chat signature kicks)
-- `network-compression-threshold=256` (safe packet framing)
-- Configurable `online-mode` toggle in **Config & Engine** (for offline/non-premium servers, install an auth plugin like `AuthMeReloaded` via the **Mods & Plugins** tab).
+### Non-Premium (TLauncher / Cracked), Non-Xbox Bedrock & Rust Client Compatibility (e.g., Horizon)
+To guarantee every launcher version and account type connects smoothly without version switching or false-positive kicks:
+- `online-mode=false` (default ON for non-premium / TLauncher / non-Xbox Bedrock support; toggleable anytime in **Config & Engine**)
+- `enforce-secure-profile=false` (prevents chat signature kicks on TLauncher, older versions, and Rust clients)
+- `prevent-proxy-connections=false` (prevents Geyser/Playit/relay false-positive disconnects)
+- `network-compression-threshold=256` (safe packet framing across Java/Bedrock/Rust clients)
+- Optional **AuthMeReloaded** (`/register` & `/login`) can be enabled directly in the server wizard or **Mods & Plugins** tab for extra nickname protection on public non-premium servers.
 
 ---
 

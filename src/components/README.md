@@ -11,10 +11,11 @@ Provides reusable, Warm-Obsidian minimalist UI primitives and numeric formatters
 - `ToastStack` — Animated non-intrusive bottom-right status/thermal/staging notification stack.
 - `EmptyState` — Clean onboarding canvas when no servers exist yet.
 - `OnboardingTour` — 7-step interactive first-run full product tour with per-step skip, full-tour skip, spotlight highlights, and replay support.
+- `TaskProgressPanel` & `GlobalProgressOverlay` — Live multi-step provisioning/download progress tracker with percentage, bytes, speed, ETA, roadmap checklist, and explicit next goal.
 - `format::{formatBytes, formatDuration, formatNumber}` — Deterministic display formatters.
 
 ## 3. Dependencies & Data Flow
-- Depends on `lucide-react`, `framer-motion`, `src/services/types.ts`, and `src/stores/useStudioStore.ts` (`ToastStack`, `OnboardingTour`, `EmptyState`).
+- Depends on `lucide-react`, `framer-motion`, `src/services/types.ts`, and `src/stores/useStudioStore.ts` (`ToastStack`, `OnboardingTour`, `GlobalProgressOverlay`, `EmptyState`).
 - Imported by `src/App.tsx` and all `src/features/*` modules.
 
 ## 4. Key Invariants & Edge Cases
@@ -30,4 +31,5 @@ Provides reusable, Warm-Obsidian minimalist UI primitives and numeric formatters
 - `ToastStack.tsx` — Global toast notification renderer.
 - `EmptyState.tsx` — First-run empty state screen.
 - `OnboardingTour.tsx` — Interactive 7-step first-run tour overlay with skip controls.
+- `TaskProgressPanel.tsx` — Live multi-step progress panel & floating global download overlay.
 - `format.ts` — Byte, duration, and compact download count formatters.

@@ -90,6 +90,10 @@ pub enum NetworkMode {
     CustomRelay,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CrossPlayConfig {
@@ -100,11 +104,15 @@ pub struct CrossPlayConfig {
     pub install_skins_restorer: bool,
     pub install_chunky: bool,
     pub install_distant_horizons: bool,
+    #[serde(default)]
+    pub install_authme: bool,
     pub bedrock_port: u16,
     pub floodgate_prefix: String,
     pub geyser_remote_mode: String, // "auto" | "local-port"
     pub rust_client_compat: bool,
     pub online_mode: bool,
+    #[serde(default = "default_true")]
+    pub allow_cracked_bedrock: bool,
     pub enforce_secure_profile: bool,
     pub network_compression_threshold: i32,
 }
@@ -119,11 +127,13 @@ impl Default for CrossPlayConfig {
             install_skins_restorer: true,
             install_chunky: true,
             install_distant_horizons: false,
+            install_authme: false,
             bedrock_port: 19132,
             floodgate_prefix: ".".to_string(),
             geyser_remote_mode: "auto".to_string(),
             rust_client_compat: true,
             online_mode: false,
+            allow_cracked_bedrock: true,
             enforce_secure_profile: false,
             network_compression_threshold: 256,
         }

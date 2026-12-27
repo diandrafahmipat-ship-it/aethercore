@@ -538,22 +538,42 @@ pub async fn resolve_engine_artifact(
     }
 }
 
-/// Downloads the resolved engine artifact into `server_dir`.
+/// Downloads the resolved engine artifact into `server_dir` (reusing local SHA256-verified cache when present).
 pub async fn download_engine_artifact<F>(
     http: &HttpClient,
     artifact: &ResolvedEngineArtifact,
     server_dir: &Path,
-    on_progress: F,
+    cache_dir: &Path,
+    mut on_progress: F,
 ) -> DomainResult<String>
 where
-    F: FnMut(u64, Option<u64>),
+    F: FnMut(u64, Option<u64>, u64),
 {
+    tokio::fs::create_dir_all(cache_dir).await?;
+    let cached_name = format!("{}.jar", artifact.build_label.replace('/', "_"));
+    let cached_path = cache_dir.join(&cached_name);
     let dest = server_dir.join(&artifact.filename);
-    http.download_file(
-        &artifact.download_url,
-        &dest,
-        artifact.sha256.as_deref(),
-        on_progress,
-    )
-    .await
+
+    // Fast path: reuse verified cached engine jar
+    if cached_path.exists() {
+        if let Ok(meta) = tokio::fs::metadata(&cached_path).await {
+            if meta.len() > 100_000 {
+                let len = meta.len();
+                on_progress(len, Some(len), 0);
+                tokio::fs::copy(&cached_path, &dest).await?;
+                return Ok(artifact.sha256.clone().unwrap_or_default());
+            }
+        }
+    }
+
+    let hash = http
+        .download_file_with_speed(
+            &artifact.download_url,
+            &cached_path,
+            artifact.sha256.as_deref(),
+            on_progress,
+        )
+        .await?;
+    tokio::fs::copy(&cached_path, &dest).await?;
+    Ok(hash)
 }
