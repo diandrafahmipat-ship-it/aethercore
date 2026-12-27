@@ -1,4 +1,5 @@
-import type { ButtonHTMLAttributes, ReactNode } from 'react';
+import type { ButtonHTMLAttributes, MouseEvent, ReactNode } from 'react';
+import { soundEngine } from '../services/soundEngine';
 
 type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger' | 'emerald' | 'amber';
 type ButtonSize = 'xs' | 'sm' | 'md';
@@ -7,11 +8,12 @@ interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: ButtonVariant;
   size?: ButtonSize;
   icon?: ReactNode;
+  silent?: boolean;
 }
 
 const VARIANT_CLASSES: Record<ButtonVariant, string> = {
   primary:
-    'bg-[#F3F4F6] text-[#0C0D10] hover:bg-white border border-transparent font-medium',
+    'bg-[#F3F4F6] text-[#0C0D10] hover:bg-white border border-transparent font-medium shadow-xs',
   emerald:
     'bg-emerald-500/15 text-emerald-400 hover:bg-emerald-500/25 border border-emerald-500/25 font-medium',
   amber:
@@ -34,15 +36,25 @@ export function Button({
   variant = 'secondary',
   size = 'sm',
   icon,
+  silent = false,
   className = '',
   disabled,
+  onClick,
   children,
   ...rest
 }: ButtonProps) {
+  const handleClick = (e: MouseEvent<HTMLButtonElement>) => {
+    if (!disabled && !silent) {
+      soundEngine.playClick();
+    }
+    onClick?.(e);
+  };
+
   return (
     <button
       disabled={disabled}
-      className={`inline-flex items-center justify-center transition-colors duration-150 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed select-none ${VARIANT_CLASSES[variant]} ${SIZE_CLASSES[size]} ${className}`}
+      onClick={handleClick}
+      className={`inline-flex items-center justify-center transition-all duration-150 active:scale-[0.97] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed disabled:active:scale-100 select-none ${VARIANT_CLASSES[variant]} ${SIZE_CLASSES[size]} ${className}`}
       {...rest}
     >
       {icon && <span className="shrink-0">{icon}</span>}

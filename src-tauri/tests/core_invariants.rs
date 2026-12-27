@@ -543,4 +543,200 @@ fn parallel_range_splitter_covers_exact_file_bytes() {
     assert!(split_byte_ranges(0, 6).is_empty());
 }
 
+#[test]
+fn viaversion_and_viabackwards_crafting_crash_patchers_and_modrinth_release_preference() {
+    use aethercore_lib::infrastructure::crossplay::config_patcher::{
+        patch_viabackwards_yaml, patch_viaversion_yaml,
+    };
+    use aethercore_lib::infrastructure::providers::modrinth::{
+        build_modrinth_facets, pick_preferred_modrinth_version, ModrinthFile, ModrinthHashes,
+        ModrinthVersion,
+    };
+
+    let vv_yaml = patch_viaversion_yaml("").expect("patch viaversion");
+    let vv: serde_yaml::Value = serde_yaml::from_str(&vv_yaml).unwrap();
+    assert_eq!(vv["handle-invalid-item-count"].as_bool(), Some(true));
+    assert_eq!(vv["ignore-1_20_5-1_21_4-click-items"].as_bool(), Some(true));
+    assert_eq!(vv["packet-limiter"]["max-per-second"].as_i64(), Some(-1));
+    assert_eq!(
+        vv["packet-limiter"]["sustained-max-per-second"].as_i64(),
+        Some(-1)
+    );
+
+    let vb_yaml = patch_viabackwards_yaml("").expect("patch viabackwards");
+    let vb: serde_yaml::Value = serde_yaml::from_str(&vb_yaml).unwrap();
+    assert_eq!(
+        vb["handle-pings-as-inv-acknowledgements"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        vb["fix-formatted-text-display-limit"].as_bool(),
+        Some(true)
+    );
+
+    let perf = PerformanceConfig::default();
+    let paper_yaml = patch_paper_global_yaml("", &perf, 8).unwrap();
+    let paper: serde_yaml::Value = serde_yaml::from_str(&paper_yaml).unwrap();
+    assert_eq!(
+        paper["packet-limiter"]["all-packets"]["max-packet-rate"].as_f64(),
+        Some(1000.0)
+    );
+
+    // Modrinth MUST pick stable `release` over newer `beta` SNAPSHOT build
+    let mk_ver = |id: &str, vtype: &str, fname: &str| ModrinthVersion {
+        id: id.into(),
+        name: Some(id.into()),
+        version_number: id.into(),
+        version_type: Some(vtype.into()),
+        game_versions: vec!["26.3".into()],
+        loaders: vec!["paper".into()],
+        date_published: None,
+        files: vec![ModrinthFile {
+            url: format!("https://cdn.modrinth.com/{fname}"),
+            filename: fname.into(),
+            primary: true,
+            size: 1024,
+            hashes: ModrinthHashes {
+                sha512: None,
+                sha1: None,
+            },
+        }],
+        dependencies: vec![],
+    };
+    let candidates = vec![
+        mk_ver("5.13.3-SNAPSHOT+1185", "beta", "ViaVersion-5.13.3-SNAPSHOT+1185.jar"),
+        mk_ver("5.13.2", "release", "ViaVersion-5.13.2.jar"),
+    ];
+    let picked = pick_preferred_modrinth_version(&candidates).unwrap();
+    assert_eq!(picked.version_number, "5.13.2");
+
+    // Modrinth facet builder: exact version vs all versions + category
+    let exact = build_modrinth_facets(ServerEngine::Paper, "26.3", true, Some("optimization"));
+    assert!(exact.contains("versions:26.3"));
+    assert!(exact.contains("categories:optimization"));
+    let all_vers = build_modrinth_facets(ServerEngine::Paper, "26.3", false, None);
+    assert!(!all_vers.contains("versions:26.3"));
+    assert!(all_vers.contains("project_type:plugin"));
+}
+
+#[test]
+fn role_repository_seeds_defaults_enforces_owner_admin_survival_and_builds_luckperms_commands() {
+    use aethercore_lib::domain::ports::RoleRepository;
+    use aethercore_lib::domain::roles::{build_role_sync_commands, ServerRole};
+
+    let dir = tempdir().unwrap();
+    let repo = SqliteRepository::open(&dir.path().join("roles.db")).unwrap();
+    let server = make_test_server(&dir.path().join("srv"));
+    repo.upsert_server(&server).unwrap();
+
+    // Auto-seeds Owner, Admin, Moderator, Survival
+    let roles = repo.list_roles(&server.id).unwrap();
+    assert_eq!(roles.len(), 4);
+    let owner = roles.iter().find(|r| r.is_owner).unwrap();
+    let admin = roles.iter().find(|r| r.slug == "admin").unwrap();
+    let survival = roles.iter().find(|r| r.is_default).unwrap();
+
+    // Built-in Owner & Survival cannot be deleted
+    assert!(repo.delete_role(&server.id, &owner.id).is_err());
+    assert!(repo.delete_role(&server.id, &survival.id).is_err());
+
+    // Create custom Builder role & assign players (Java + Bedrock `.Name`)
+    let builder = ServerRole {
+        id: "role-builder-1".into(),
+        server_id: server.id.clone(),
+        name: "Builder".into(),
+        slug: "builder".into(),
+        color: "#A855F7".into(),
+        prefix: "[Builder] ".into(),
+        is_owner: false,
+        is_default: false,
+        permissions: vec!["cheats_gamemode".into(), "world_time_weather".into()],
+        updated_at: Utc::now(),
+    };
+    repo.upsert_role(&builder).unwrap();
+
+    repo.assign_player_role(&server.id, "DiandraOwner", &owner.id).unwrap();
+    repo.assign_player_role(&server.id, ".BedrockAdmin", &admin.id).unwrap();
+    repo.assign_player_role(&server.id, "CraftBuilder", &builder.id).unwrap();
+
+    let all_roles = repo.list_roles(&server.id).unwrap();
+    let assignments = repo.list_player_roles(&server.id).unwrap();
+    assert_eq!(assignments.len(), 3);
+
+    let cmds = build_role_sync_commands(&all_roles, &assignments, true);
+    assert!(cmds.iter().any(|c| c == "lp group owner permission set * true"));
+    assert!(cmds.iter().any(|c| c == "op DiandraOwner"));
+    assert!(cmds.iter().any(|c| c == "lp user DiandraOwner parent set owner"));
+    assert!(cmds.iter().any(|c| c == "deop .BedrockAdmin"));
+    assert!(cmds.iter().any(|c| c == "lp user .BedrockAdmin parent set admin"));
+    assert!(cmds
+        .iter()
+        .any(|c| c == "lp group builder permission set minecraft.command.gamemode true"));
+    assert!(cmds
+        .iter()
+        .any(|c| c == "lp group default permission set minecraft.command.gamemode false"));
+
+    // Deleting custom Builder role must safely reassign CraftBuilder back to Survival default!
+    repo.delete_role(&server.id, &builder.id).unwrap();
+    let after_del = repo.list_player_roles(&server.id).unwrap();
+    let reassigned = after_del
+        .iter()
+        .find(|a| a.username == "CraftBuilder")
+        .unwrap();
+    assert_eq!(reassigned.role_id, survival.id);
+}
+
+#[test]
+fn aternos_file_manager_enforces_sandbox_and_hot_stages_jars_while_running() {
+    use aethercore_lib::application::file_service;
+
+    let dir = tempdir().unwrap();
+    let repo = SqliteRepository::open(&dir.path().join("files.db")).unwrap();
+    let srv_dir = dir.path().join("srv");
+    std::fs::create_dir_all(srv_dir.join("plugins")).unwrap();
+    let server = make_test_server(&srv_dir);
+    repo.upsert_server(&server).unwrap();
+
+    // Create folder, write text file, read back, rename, list
+    file_service::create_server_directory(&server, "config/custom").unwrap();
+    file_service::write_server_text_file(&server, "config/custom/test.yml", "enabled: true\n")
+        .unwrap();
+    assert_eq!(
+        file_service::read_server_text_file(&server, "config/custom/test.yml").unwrap(),
+        "enabled: true\n"
+    );
+    let renamed =
+        file_service::rename_server_entry(&server, "config/custom/test.yml", "renamed.yml")
+            .unwrap();
+    assert_eq!(renamed, "config/custom/renamed.yml");
+
+    let listing = file_service::list_server_files(&server, "config/custom").unwrap();
+    assert_eq!(listing.len(), 1);
+    assert_eq!(listing[0].name, "renamed.yml");
+    assert!(listing[0].editable);
+
+    // Path traversal outside server root MUST be blocked!
+    assert!(file_service::list_server_files(&server, "../../etc").is_err());
+    assert!(file_service::read_server_text_file(&server, "../escape.txt").is_err());
+    assert!(file_service::write_server_text_file(&server, "../../pwn.txt", "no").is_err());
+    assert!(file_service::delete_server_entry(&server, "", false).is_err());
+
+    // Uploading .jar to plugins/ while server is ONLINE must route into Hot-Staging!
+    let external_jar = dir.path().join("ExternalMod.jar");
+    std::fs::write(&external_jar, b"fake-jar").unwrap();
+    let res = file_service::upload_files_to_server_dir(
+        &repo,
+        &server,
+        true,
+        "plugins",
+        &[external_jar],
+    )
+    .unwrap();
+    assert_eq!(res.staged_count, 1);
+    assert_eq!(res.uploaded_count, 0);
+    assert!(!srv_dir.join("plugins/ExternalMod.jar").exists());
+    assert_eq!(repo.list_staged(&server.id).unwrap().len(), 1);
+}
+
+
 

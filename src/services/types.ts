@@ -38,7 +38,12 @@ export type BackupStage =
   | 'completed'
   | 'failed';
 
-export type AddonSource = 'modrinth' | 'hangar' | 'geyser-api' | 'local-upload';
+export type AddonSource =
+  | 'modrinth'
+  | 'hangar'
+  | 'spiget'
+  | 'geyser-api'
+  | 'local-upload';
 
 export type StagedAction = 'install' | 'remove' | 'enable' | 'disable' | 'update';
 
@@ -179,6 +184,91 @@ export interface RemoteAddon {
   downloadUrl: string | null;
   filename: string | null;
   dependencies: string[];
+}
+
+export interface RemoteAddonVersion {
+  versionId: string;
+  versionNumber: string;
+  name: string;
+  releaseType: string;
+  gameVersions: string[];
+  loaders: string[];
+  filename: string;
+  downloadUrl: string;
+  sizeBytes: number;
+  datePublished: string;
+  sha256: string | null;
+}
+
+export interface PermissionDescriptor {
+  key: string;
+  label: string;
+  description: string;
+  category: string;
+  nodes: string[];
+}
+
+export interface ServerRole {
+  id: string;
+  serverId: string;
+  name: string;
+  slug: string;
+  color: string;
+  prefix: string;
+  isOwner: boolean;
+  isDefault: boolean;
+  permissions: string[];
+  updatedAt: string;
+}
+
+export interface UpsertRoleRequest {
+  id: string | null;
+  name: string;
+  color: string;
+  prefix: string;
+  permissions: string[];
+}
+
+export interface PlayerRoleAssignment {
+  serverId: string;
+  username: string;
+  roleId: string;
+  roleName: string;
+  roleSlug: string;
+  roleColor: string;
+  isOwner: boolean;
+  updatedAt: string;
+}
+
+export interface RoleSyncReport {
+  appliedLive: boolean;
+  luckpermsInstalled: boolean;
+  commandsDispatched: number;
+  message: string;
+}
+
+export interface ServerRolesState {
+  luckpermsInstalled: boolean;
+  catalog: PermissionDescriptor[];
+  roles: ServerRole[];
+  assignments: PlayerRoleAssignment[];
+}
+
+export interface ServerFileEntry {
+  name: string;
+  relPath: string;
+  isDir: boolean;
+  sizeBytes: number;
+  modifiedAt: string | null;
+  editable: boolean;
+  extension: string;
+}
+
+export interface FileUploadResult {
+  uploadedCount: number;
+  stagedCount: number;
+  filenames: string[];
+  message: string;
 }
 
 export interface StagedOperation {

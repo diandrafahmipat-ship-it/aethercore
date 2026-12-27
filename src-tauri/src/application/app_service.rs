@@ -15,6 +15,7 @@ use crate::application::events::{
     DownloadProgressEvent, EventSink, PendingChangesEvent, ServerStatusEvent, TaskStepState,
     TaskStepStatus, ThermalAlertEvent,
 };
+use crate::application::file_service::{self, FileUploadResult, ServerFileEntry};
 use crate::application::staging_service::{
     addon_dir_for, apply_all_staged_operations, queue_or_apply_file_install,
     queue_or_apply_remove, queue_or_apply_toggle,
@@ -22,8 +23,16 @@ use crate::application::staging_service::{
 use crate::application::world_service;
 use crate::domain::backup::{BackupRecord, BackupTrigger, CloudBackupItem, GoogleDriveConfig};
 use crate::domain::error::{DomainError, DomainResult};
-use crate::domain::mods::{AddonSource, InstalledAddon, RemoteAddon, StagedOperation};
-use crate::domain::ports::{BackupRepository, SecretStore, ServerRepository, StagingRepository};
+use crate::domain::mods::{
+    AddonSource, InstalledAddon, RemoteAddon, RemoteAddonVersion, StagedOperation,
+};
+use crate::domain::ports::{
+    BackupRepository, RoleRepository, SecretStore, ServerRepository, StagingRepository,
+};
+use crate::domain::roles::{
+    build_role_sync_commands, permission_catalog, sanitize_mc_username, RoleSyncReport,
+    ServerRole, ServerRolesState, UpsertRoleRequest,
+};
 use crate::domain::security::{
     ensure_contained_path, sanitize_console_command, sanitize_filename, sanitize_slug, validate_port,
 };
@@ -40,7 +49,10 @@ use crate::infrastructure::backup::gdrive::{
 };
 use crate::infrastructure::backup::secret_store::HybridSecretStore;
 use crate::infrastructure::crossplay::config_patcher::{sync_all_server_configs, write_eula};
-use crate::infrastructure::crossplay::installer::{install_crossplay_suite, install_curated_addon};
+use crate::infrastructure::crossplay::installer::{
+    has_luckperms_installed, heal_unstable_via_snapshots, install_crossplay_suite,
+    install_curated_addon,
+};
 use crate::infrastructure::networking::playit::{
     ensure_playit_binary, start_playit_agent, PlayitHandle,
 };
@@ -61,10 +73,16 @@ use crate::infrastructure::process::runner::{
 use crate::infrastructure::providers::engines::{
     download_engine_artifact, fetch_engine_versions, resolve_engine_artifact,
 };
-use crate::infrastructure::providers::hangar::{resolve_hangar_latest, search_hangar};
+use crate::infrastructure::providers::hangar::{
+    list_hangar_versions, resolve_hangar_latest, search_hangar,
+};
 use crate::infrastructure::providers::http::HttpClient;
 use crate::infrastructure::providers::modrinth::{
-    resolve_modrinth_latest_version, search_modrinth,
+    list_modrinth_versions, resolve_modrinth_latest_version, resolve_modrinth_version_by_id,
+    search_modrinth,
+};
+use crate::infrastructure::providers::spiget::{
+    list_spiget_versions, resolve_spiget_latest, search_spiget,
 };
 use crate::infrastructure::storage::sqlite_repo::SqliteRepository;
 use crate::infrastructure::telemetry::hardware::HardwareMonitor;
@@ -81,6 +99,7 @@ const CORE_CROSSPLAY_PREFIXES: &[&str] = &[
     "skinsrestorer",
     "chunky",
     "authme",
+    "luckperms",
 ];
 
 /// Central application orchestrator uniting all repositories, process runners, tunnels, backups, and telemetry.
@@ -110,6 +129,56 @@ struct ServiceRunnerObserver {
 impl RunnerObserver for ServiceRunnerObserver {
     fn on_log(&self, line: ConsoleLogLine) {
         if let Some(svc) = self.service.upgrade() {
+            if line.clean.contains("joined the game") {
+                if let Some(
+                    crate::infrastructure::telemetry::log_parser::ParsedLogSignal::PlayerJoined {
+                        username,
+                        ..
+                    },
+                ) = crate::infrastructure::telemetry::log_parser::parse_log_signal(
+                    &line.clean,
+                    ".",
+                    3000,
+                ) {
+                    let svc_c = Arc::clone(&svc);
+                    let sid = line.server_id.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                        let Ok(assignments) = svc_c.repo.list_player_roles(&sid) else {
+                            return;
+                        };
+                        let Some(matched) = assignments
+                            .into_iter()
+                            .find(|a| a.username.eq_ignore_ascii_case(&username))
+                        else {
+                            return;
+                        };
+                        let Some(handle) = svc_c.running.read().await.get(&sid).cloned() else {
+                            return;
+                        };
+                        let Ok(Some(srv)) = svc_c.repo.get_server(&sid) else {
+                            return;
+                        };
+                        let has_lp =
+                            has_luckperms_installed(Path::new(&srv.server_dir), srv.engine);
+                        let op_cmd = if matched.is_owner {
+                            format!("op {username}")
+                        } else {
+                            format!("deop {username}")
+                        };
+                        let _ = handle.send_command(&op_cmd).await;
+                        if has_lp && !matched.role_slug.trim().is_empty() {
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                            let _ = handle
+                                .send_command(&format!(
+                                    "lp user {username} parent set {}",
+                                    matched.role_slug.trim()
+                                ))
+                                .await;
+                        }
+                    });
+                }
+            }
             svc.events.emit_console_log(line);
         }
     }
@@ -120,6 +189,36 @@ impl RunnerObserver for ServiceRunnerObserver {
                 server_id: server_id.to_string(),
                 status,
             });
+            if status == ServerStatus::Online {
+                let sid = server_id.to_string();
+                tokio::spawn(async move {
+                    // Wait briefly for LuckPerms & plugins to complete onEnable before pushing role rules
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    let has_assignments = svc
+                        .repo
+                        .list_player_roles(&sid)
+                        .map(|list| !list.is_empty())
+                        .unwrap_or(false);
+                    if has_assignments {
+                        if let Ok(report) = svc.sync_server_roles(&sid).await {
+                            if report.applied_live && report.commands_dispatched > 0 {
+                                let line = svc
+                                    .logs
+                                    .push(
+                                        &sid,
+                                        LogLevel::System,
+                                        format!(
+                                            "[AetherCore Roles] {}",
+                                            report.message
+                                        ),
+                                    )
+                                    .await;
+                                svc.events.emit_console_log(line);
+                            }
+                        }
+                    }
+                });
+            }
         }
     }
 
@@ -1217,6 +1316,34 @@ impl AppService {
         // 3. Resolve or auto-provision the exact Eclipse Temurin JDK required by this Minecraft version
         let java_info = self.resolve_java_for_server(&server).await?;
 
+        // 3b. Auto-Heal unstable ViaVersion/ViaBackwards/ViaRewind SNAPSHOT builds on existing servers
+        // to prevent `DecoderException: Failed to decode packet 'serverbound/minecraft:container_click'` crafting crashes!
+        if server.crossplay.enabled && server.crossplay.install_viaversion {
+            let crossplay_cache = self.app_data_dir.join("cache").join("crossplay");
+            match heal_unstable_via_snapshots(
+                &self.http,
+                Path::new(&server.server_dir),
+                &crossplay_cache,
+                server.engine,
+                &server.minecraft_version,
+            )
+            .await
+            {
+                Ok(healed) if !healed.is_empty() => {
+                    let msg = format!(
+                        "[AetherCore Auto-Fix] Mengganti plugin Via SNAPSHOT ke rilis STABLE (anti-crash crafting): {}",
+                        healed.join(", ")
+                    );
+                    let line = self.logs.push(server_id, LogLevel::System, msg).await;
+                    self.events.emit_console_log(line);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!("Via snapshot auto-heal skipped: {e}");
+                }
+            }
+        }
+
         // 4. Sync configs + generate Java-version-safe optimized JVM flags
         let telemetry = self.get_host_telemetry();
         sync_all_server_configs(&server, telemetry.cpu_cores)?;
@@ -1455,6 +1582,223 @@ impl AppService {
             }
         };
         self.send_console_command(server_id, &cmd).await
+    }
+
+    // =========================================================================
+    // Role & Permission System (Owner, Admin, Moderator, Survival & Custom)
+    // =========================================================================
+
+    pub fn get_server_roles_state(&self, server_id: &str) -> DomainResult<ServerRolesState> {
+        let server = self.require_server(server_id)?;
+        let roles = self.repo.list_roles(server_id)?;
+        let assignments = self.repo.list_player_roles(server_id)?;
+        let luckperms_installed =
+            has_luckperms_installed(Path::new(&server.server_dir), server.engine);
+        Ok(ServerRolesState {
+            luckperms_installed,
+            catalog: permission_catalog(),
+            roles,
+            assignments,
+        })
+    }
+
+    pub async fn upsert_server_role(
+        &self,
+        server_id: &str,
+        req: UpsertRoleRequest,
+    ) -> DomainResult<ServerRole> {
+        let _server = self.require_server(server_id)?;
+        let name = req.name.trim();
+        if name.is_empty() || name.len() > 32 {
+            return Err(DomainError::Validation(
+                "Nama role harus 1–32 karakter".into(),
+            ));
+        }
+
+        let existing = self.repo.list_roles(server_id)?;
+        let existing_match = req
+            .id
+            .as_deref()
+            .and_then(|id| existing.iter().find(|r| r.id == id));
+
+        let valid_keys: HashSet<String> =
+            permission_catalog().into_iter().map(|p| p.key).collect();
+
+        let (id, slug, is_owner, is_default, permissions) = if let Some(prev) = existing_match {
+            let perms = if prev.is_owner {
+                // Owner always retains full unrestricted permissions
+                permission_catalog().into_iter().map(|p| p.key).collect()
+            } else {
+                req.permissions
+                    .into_iter()
+                    .filter(|k| valid_keys.contains(k))
+                    .collect()
+            };
+            (
+                prev.id.clone(),
+                prev.slug.clone(),
+                prev.is_owner,
+                prev.is_default,
+                perms,
+            )
+        } else {
+            let base_slug = sanitize_slug(name)?;
+            let mut candidate = base_slug.clone();
+            let mut n = 2u32;
+            while existing.iter().any(|r| r.slug == candidate) {
+                candidate = format!("{base_slug}-{n}");
+                n += 1;
+            }
+            let perms = req
+                .permissions
+                .into_iter()
+                .filter(|k| valid_keys.contains(k))
+                .collect();
+            (Uuid::new_v4().to_string(), candidate, false, false, perms)
+        };
+
+        let color = {
+            let trimmed = req.color.trim();
+            if trimmed.starts_with('#') && (trimmed.len() == 7 || trimmed.len() == 4) {
+                trimmed.to_string()
+            } else {
+                "#38BDF8".to_string()
+            }
+        };
+
+        let role = ServerRole {
+            id,
+            server_id: server_id.to_string(),
+            name: name.to_string(),
+            slug,
+            color,
+            prefix: req.prefix.chars().take(24).collect(),
+            is_owner,
+            is_default,
+            permissions,
+            updated_at: Utc::now(),
+        };
+
+        self.repo.upsert_role(&role)?;
+        let _ = self.sync_server_roles(server_id).await;
+        Ok(role)
+    }
+
+    pub async fn delete_server_role(&self, server_id: &str, role_id: &str) -> DomainResult<()> {
+        let _server = self.require_server(server_id)?;
+        self.repo.delete_role(server_id, role_id)?;
+        let _ = self.sync_server_roles(server_id).await;
+        Ok(())
+    }
+
+    pub async fn assign_player_role(
+        &self,
+        server_id: &str,
+        username: &str,
+        role_id: &str,
+    ) -> DomainResult<RoleSyncReport> {
+        let _server = self.require_server(server_id)?;
+        let clean_name = sanitize_mc_username(username).ok_or_else(|| {
+            DomainError::Validation(
+                "Username Minecraft tidak valid (gunakan huruf, angka, _, ., atau - maks 32 karakter)".into(),
+            )
+        })?;
+        // Ensure default roles exist before assigning
+        let _ = self.repo.list_roles(server_id)?;
+        self.repo
+            .assign_player_role(server_id, &clean_name, role_id)?;
+        self.sync_server_roles(server_id).await
+    }
+
+    pub async fn remove_player_role(
+        &self,
+        server_id: &str,
+        username: &str,
+    ) -> DomainResult<RoleSyncReport> {
+        let server = self.require_server(server_id)?;
+        let clean_name = sanitize_mc_username(username)
+            .ok_or_else(|| DomainError::Validation("Username Minecraft tidak valid".into()))?;
+        self.repo.remove_player_role(server_id, &clean_name)?;
+
+        let luckperms_installed =
+            has_luckperms_installed(Path::new(&server.server_dir), server.engine);
+
+        if let Some(handle) = self.running.read().await.get(server_id).cloned() {
+            let _ = handle.send_command(&format!("deop {clean_name}")).await;
+            if luckperms_installed {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let _ = handle
+                    .send_command(&format!("lp user {clean_name} parent set default"))
+                    .await;
+            }
+            Ok(RoleSyncReport {
+                applied_live: true,
+                luckperms_installed,
+                commands_dispatched: if luckperms_installed { 2 } else { 1 },
+                message: format!("{clean_name} dikembalikan ke role Survival biasa secara live."),
+            })
+        } else {
+            Ok(RoleSyncReport {
+                applied_live: false,
+                luckperms_installed,
+                commands_dispatched: 0,
+                message: format!(
+                    "{clean_name} dihapus dari daftar role khusus (akan aktif saat server berjalan)."
+                ),
+            })
+        }
+    }
+
+    pub async fn sync_server_roles(&self, server_id: &str) -> DomainResult<RoleSyncReport> {
+        let server = self.require_server(server_id)?;
+        let roles = self.repo.list_roles(server_id)?;
+        let assignments = self.repo.list_player_roles(server_id)?;
+        let luckperms_installed =
+            has_luckperms_installed(Path::new(&server.server_dir), server.engine);
+
+        let commands = build_role_sync_commands(&roles, &assignments, luckperms_installed);
+
+        let Some(handle) = self.running.read().await.get(server_id).cloned() else {
+            return Ok(RoleSyncReport {
+                applied_live: false,
+                luckperms_installed,
+                commands_dispatched: 0,
+                message: "Konfigurasi role tersimpan. Akan otomatis diterapkan saat server dinyalakan."
+                    .into(),
+            });
+        };
+
+        let mut dispatched = 0usize;
+        for cmd in &commands {
+            if handle.send_command(cmd).await.is_ok() {
+                dispatched += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(35)).await;
+        }
+
+        let message = if luckperms_installed {
+            format!(
+                "Sinkronisasi selesai: {} role & {} pemain diterapkan live via LuckPerms + OP.",
+                roles.len(),
+                assignments.len()
+            )
+        } else {
+            format!(
+                "Sinkronisasi OP/De-OP selesai untuk {} pemain. Pasang LuckPerms 1-klik agar izin granular Admin/Moderator aktif penuh!",
+                assignments.len()
+            )
+        };
+
+        Ok(RoleSyncReport {
+            applied_live: true,
+            luckperms_installed,
+            commands_dispatched: dispatched,
+            message,
+        })
+    }
+
+    pub async fn install_luckperms(&self, server_id: &str) -> DomainResult<bool> {
+        self.install_curated_tool(server_id, "luckperms").await
     }
 
     // =========================================================================
@@ -1802,22 +2146,91 @@ impl AppService {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn search_remote_addons(
         &self,
         server_id: &str,
         query: &str,
         source: AddonSource,
+        exact_version_only: bool,
+        category: Option<&str>,
+        offset: u32,
+        limit: u32,
     ) -> DomainResult<Vec<RemoteAddon>> {
         let server = self.require_server(server_id)?;
         match source {
             AddonSource::Modrinth => {
-                search_modrinth(&self.http, query, server.engine, &server.minecraft_version, 20)
-                    .await
+                search_modrinth(
+                    &self.http,
+                    query,
+                    server.engine,
+                    &server.minecraft_version,
+                    exact_version_only,
+                    category,
+                    offset,
+                    limit,
+                )
+                .await
             }
             AddonSource::Hangar => {
-                search_hangar(&self.http, query, &server.minecraft_version, 20).await
+                search_hangar(
+                    &self.http,
+                    query,
+                    &server.minecraft_version,
+                    exact_version_only,
+                    category,
+                    offset,
+                    limit,
+                )
+                .await
             }
-            _ => Ok(Vec::new()),
+            AddonSource::Spiget => {
+                search_spiget(
+                    &self.http,
+                    query,
+                    &server.minecraft_version,
+                    exact_version_only,
+                    offset,
+                    limit,
+                )
+                .await
+            }
+            AddonSource::GeyserApi | AddonSource::LocalUpload => Ok(Vec::new()),
+        }
+    }
+
+    /// Lists downloadable `.jar` versions for a specific remote Modrinth, Hangar, or Spiget project.
+    pub async fn list_remote_addon_versions(
+        &self,
+        server_id: &str,
+        source: AddonSource,
+        project_id: &str,
+        title: &str,
+        exact_version_only: bool,
+    ) -> DomainResult<Vec<RemoteAddonVersion>> {
+        let server = self.require_server(server_id)?;
+        match source {
+            AddonSource::Modrinth => {
+                list_modrinth_versions(
+                    &self.http,
+                    project_id,
+                    server.engine,
+                    &server.minecraft_version,
+                    exact_version_only,
+                )
+                .await
+            }
+            AddonSource::Hangar => {
+                list_hangar_versions(
+                    &self.http,
+                    project_id,
+                    &server.minecraft_version,
+                    exact_version_only,
+                )
+                .await
+            }
+            AddonSource::Spiget => list_spiget_versions(&self.http, project_id, title).await,
+            AddonSource::GeyserApi | AddonSource::LocalUpload => Ok(Vec::new()),
         }
     }
 
@@ -2031,7 +2444,61 @@ impl AppService {
                 )?;
                 let _ = tokio::fs::remove_file(&tmp_path).await;
             }
-            _ => {
+            AddonSource::Spiget => {
+                let (ver_name, raw_filename, dl_url) =
+                    resolve_spiget_latest(&self.http, project_id, title).await?;
+                let safe_name = sanitize_filename(&raw_filename)?;
+                let tmp_path = temp_dir.join(&safe_name);
+                let events_c = Arc::clone(&self.events);
+                let tid_c = task_id.clone();
+                let stg_c = stage.clone();
+                let sid_c = server_id.to_string();
+                let title_c = title.to_string();
+                self.http
+                    .download_file_with_speed(&dl_url, &tmp_path, None, move |dl, total, speed_bps| {
+                        let pct = total
+                            .filter(|&t| t > 0)
+                            .map(|t| 20.0 + (dl as f32 / t as f32) * 75.0)
+                            .unwrap_or(60.0);
+                        events_c.emit_download_progress(DownloadProgressEvent {
+                            task_id: tid_c.clone(),
+                            server_id: Some(sid_c.clone()),
+                            stage: stg_c.clone(),
+                            label: format!("Mengunduh {title_c} (SpigotMC)..."),
+                            next_goal: "Berikutnya: Pasang file .jar ke folder plugins.".into(),
+                            current_step: 2,
+                            total_steps: 2,
+                            downloaded_bytes: dl,
+                            total_bytes: total,
+                            speed_bps,
+                            progress_pct: pct,
+                            steps: vec![
+                                TaskStepStatus {
+                                    title: format!("Cari rilis {title_c}"),
+                                    state: TaskStepState::Done,
+                                    detail: None,
+                                },
+                                TaskStepStatus {
+                                    title: "Unduh & Pasang File .jar".into(),
+                                    state: TaskStepState::Active,
+                                    detail: Some(format!("{:.1} MB", dl as f64 / 1_048_576.0)),
+                                },
+                            ],
+                            done: false,
+                        });
+                    })
+                    .await?;
+                any_staged = queue_or_apply_file_install(
+                    self.repo.as_ref(),
+                    &server,
+                    is_running,
+                    &tmp_path,
+                    &safe_name,
+                    format!("Install {title} ({ver_name})"),
+                )?;
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+            }
+            AddonSource::GeyserApi | AddonSource::LocalUpload => {
                 return Err(DomainError::Validation(
                     "Unsupported remote addon source".into(),
                 ))
@@ -2043,6 +2510,156 @@ impl AppService {
             server_id: Some(server_id.to_string()),
             stage,
             label: format!("{title} selesai dipasang!"),
+            next_goal: if any_staged {
+                "Klik Apply on Safe Restart di header atas untuk mengaktifkan.".into()
+            } else {
+                "Siap digunakan saat server berjalan.".into()
+            },
+            current_step: 2,
+            total_steps: 2,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            speed_bps: 0,
+            progress_pct: 100.0,
+            steps: vec![],
+            done: true,
+        });
+
+        if any_staged {
+            let count = self.repo.list_staged(server_id)?.len();
+            self.events.emit_pending_changes(PendingChangesEvent {
+                server_id: server_id.to_string(),
+                count,
+            });
+        }
+        Ok(any_staged)
+    }
+
+    /// Installs a user-selected specific `.jar` version from Modrinth, Hangar, or Spiget.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn install_remote_addon_version(
+        &self,
+        server_id: &str,
+        source: AddonSource,
+        project_id: &str,
+        version_id: &str,
+        title: &str,
+        download_url: &str,
+        filename: &str,
+        sha256: Option<&str>,
+    ) -> DomainResult<bool> {
+        let server = self.require_server(server_id)?;
+        let is_running = self.running.read().await.contains_key(server_id);
+        let temp_dir = self.app_data_dir.join("cache").join("addon_dl");
+        tokio::fs::create_dir_all(&temp_dir).await?;
+
+        let (resolved_url, resolved_name, resolved_sha, modrinth_deps) =
+            if source == AddonSource::Modrinth && !version_id.trim().is_empty() {
+                let (ver, file) = resolve_modrinth_version_by_id(&self.http, version_id).await?;
+                let deps: Vec<String> = ver
+                    .dependencies
+                    .into_iter()
+                    .filter(|d| d.dependency_type == "required")
+                    .filter_map(|d| d.project_id)
+                    .collect();
+                (file.url, file.filename, None, deps)
+            } else {
+                (
+                    download_url.to_string(),
+                    filename.to_string(),
+                    sha256.map(ToString::to_string),
+                    Vec::new(),
+                )
+            };
+
+        let safe_name = sanitize_filename(&resolved_name)?;
+        let tmp_path = temp_dir.join(&safe_name);
+        let task_id = format!("addon-{project_id}-{version_id}");
+        let stage = format!("Memasang {title}");
+
+        let events_c = Arc::clone(&self.events);
+        let tid_c = task_id.clone();
+        let stg_c = stage.clone();
+        let sid_c = server_id.to_string();
+        let fname_c = safe_name.clone();
+        self.http
+            .download_file_with_speed(
+                &resolved_url,
+                &tmp_path,
+                resolved_sha.as_deref(),
+                move |dl, total, speed_bps| {
+                    let pct = total
+                        .filter(|&t| t > 0)
+                        .map(|t| 15.0 + (dl as f32 / t as f32) * 80.0)
+                        .unwrap_or(55.0);
+                    events_c.emit_download_progress(DownloadProgressEvent {
+                        task_id: tid_c.clone(),
+                        server_id: Some(sid_c.clone()),
+                        stage: stg_c.clone(),
+                        label: format!("Mengunduh {fname_c}..."),
+                        next_goal: "Berikutnya: Pasang file .jar ke server.".into(),
+                        current_step: 1,
+                        total_steps: 2,
+                        downloaded_bytes: dl,
+                        total_bytes: total,
+                        speed_bps,
+                        progress_pct: pct,
+                        steps: vec![],
+                        done: false,
+                    });
+                },
+            )
+            .await?;
+
+        let mut any_staged = queue_or_apply_file_install(
+            self.repo.as_ref(),
+            &server,
+            is_running,
+            &tmp_path,
+            &safe_name,
+            format!("Install {title} ({safe_name})"),
+        )?;
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+
+        // Also resolve required Modrinth dependencies automatically
+        for dep_pid in modrinth_deps {
+            if let Ok((dver, dfile)) = resolve_modrinth_latest_version(
+                &self.http,
+                &dep_pid,
+                server.engine,
+                &server.minecraft_version,
+            )
+            .await
+            {
+                if let Ok(dname) = sanitize_filename(&dfile.filename) {
+                    let dtmp = temp_dir.join(&dname);
+                    if self
+                        .http
+                        .download_file(&dfile.url, &dtmp, None, |_, _| {})
+                        .await
+                        .is_ok()
+                    {
+                        if let Ok(dstaged) = queue_or_apply_file_install(
+                            self.repo.as_ref(),
+                            &server,
+                            is_running,
+                            &dtmp,
+                            &dname,
+                            format!("Install dependency {dep_pid} ({})", dver.version_number),
+                        ) {
+                            any_staged |= dstaged;
+                        }
+                        let _ = tokio::fs::remove_file(&dtmp).await;
+                    }
+                }
+            }
+        }
+
+        self.events.emit_download_progress(DownloadProgressEvent {
+            task_id,
+            server_id: Some(server_id.to_string()),
+            stage,
+            label: format!("{safe_name} selesai dipasang!"),
             next_goal: if any_staged {
                 "Klik Apply on Safe Restart di header atas untuk mengaktifkan.".into()
             } else {
@@ -2126,7 +2743,7 @@ impl AppService {
         Ok(staged)
     }
 
-    /// 1-click installer for Chunky, Distant Horizons Server Support, BlueMap, or Squaremap.
+    /// 1-click installer for Chunky, Distant Horizons Server Support, BlueMap, Squaremap, or LuckPerms.
     pub async fn install_curated_tool(&self, server_id: &str, tool: &str) -> DomainResult<bool> {
         let server = self.require_server(server_id)?;
         let slug = match tool {
@@ -2140,6 +2757,7 @@ impl AppService {
             }
             "bluemap" => "bluemap",
             "squaremap" => "squaremap",
+            "luckperms" => "luckperms",
             _ => {
                 return Err(DomainError::Validation(format!(
                     "Unknown curated tool: {tool}"
@@ -2548,6 +3166,8 @@ impl AppService {
             "config/Geyser-Fabric/config.yml",
             "plugins/floodgate/config.yml",
             "config/floodgate/config.yml",
+            "plugins/ViaVersion/config.yml",
+            "plugins/ViaBackwards/config.yml",
             "config/paper-global.yml",
             "config/paper-world-defaults.yml",
             "bukkit.yml",
@@ -2587,6 +3207,85 @@ impl AppService {
         }
         std::fs::write(full, content)?;
         Ok(())
+    }
+
+    // =========================================================================
+    // Aternos-Style Full Server File Manager
+    // =========================================================================
+
+    pub fn list_server_files(
+        &self,
+        server_id: &str,
+        rel_dir: &str,
+    ) -> DomainResult<Vec<ServerFileEntry>> {
+        let server = self.require_server(server_id)?;
+        file_service::list_server_files(&server, rel_dir)
+    }
+
+    pub fn create_server_directory(&self, server_id: &str, rel_path: &str) -> DomainResult<()> {
+        let server = self.require_server(server_id)?;
+        file_service::create_server_directory(&server, rel_path)
+    }
+
+    pub fn read_server_text_file(&self, server_id: &str, rel_path: &str) -> DomainResult<String> {
+        let server = self.require_server(server_id)?;
+        file_service::read_server_text_file(&server, rel_path)
+    }
+
+    pub fn write_server_text_file(
+        &self,
+        server_id: &str,
+        rel_path: &str,
+        content: &str,
+    ) -> DomainResult<()> {
+        let server = self.require_server(server_id)?;
+        file_service::write_server_text_file(&server, rel_path, content)
+    }
+
+    pub fn rename_server_entry(
+        &self,
+        server_id: &str,
+        old_rel_path: &str,
+        new_name: &str,
+    ) -> DomainResult<String> {
+        let server = self.require_server(server_id)?;
+        file_service::rename_server_entry(&server, old_rel_path, new_name)
+    }
+
+    pub async fn delete_server_entry(&self, server_id: &str, rel_path: &str) -> DomainResult<()> {
+        let server = self.require_server(server_id)?;
+        let is_running = self.running.read().await.contains_key(server_id);
+        file_service::delete_server_entry(&server, rel_path, is_running)
+    }
+
+    pub async fn upload_files_to_server_dir(
+        &self,
+        server_id: &str,
+        rel_dir: &str,
+        source_paths: &[PathBuf],
+    ) -> DomainResult<FileUploadResult> {
+        let server = self.require_server(server_id)?;
+        let is_running = self.running.read().await.contains_key(server_id);
+        let result = file_service::upload_files_to_server_dir(
+            self.repo.as_ref(),
+            &server,
+            is_running,
+            rel_dir,
+            source_paths,
+        )?;
+        if result.staged_count > 0 {
+            let count = self.repo.list_staged(server_id)?.len();
+            self.events.emit_pending_changes(PendingChangesEvent {
+                server_id: server_id.to_string(),
+                count,
+            });
+        }
+        Ok(result)
+    }
+
+    pub fn open_server_folder_in_os(&self, server_id: &str, rel_dir: &str) -> DomainResult<()> {
+        let server = self.require_server(server_id)?;
+        file_service::open_server_folder_in_os(&server, rel_dir)
     }
 
     fn require_server(&self, server_id: &str) -> DomainResult<ServerInstance> {

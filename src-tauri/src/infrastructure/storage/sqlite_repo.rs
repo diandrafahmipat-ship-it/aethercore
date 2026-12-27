@@ -7,10 +7,13 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::domain::backup::{BackupFormat, BackupRecord, BackupTrigger, GoogleDriveConfig};
 use crate::domain::error::{DomainError, DomainResult};
 use crate::domain::mods::{StagedAction, StagedOperation};
-use crate::domain::ports::{BackupRepository, ServerRepository, StagingRepository};
+use crate::domain::ports::{
+    BackupRepository, RoleRepository, ServerRepository, StagingRepository,
+};
+use crate::domain::roles::{default_roles_for_server, PlayerRoleAssignment, ServerRole};
 use crate::domain::server::ServerInstance;
 
-/// SQLite-backed persistence repository for servers, backups, staged ops, and app settings.
+/// SQLite-backed persistence repository for servers, backups, staged ops, roles, and app settings.
 pub struct SqliteRepository {
     conn: Mutex<Connection>,
 }
@@ -70,6 +73,34 @@ impl SqliteRepository {
 
             CREATE INDEX IF NOT EXISTS idx_staged_server
                 ON staged_operations(server_id, created_at ASC);
+
+            CREATE TABLE IF NOT EXISTS server_roles (
+                id TEXT PRIMARY KEY,
+                server_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                slug TEXT NOT NULL,
+                color TEXT NOT NULL,
+                prefix TEXT NOT NULL,
+                is_owner INTEGER NOT NULL DEFAULT 0,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                permissions_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(server_id, slug),
+                FOREIGN KEY(server_id) REFERENCES servers(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_roles_server
+                ON server_roles(server_id);
+
+            CREATE TABLE IF NOT EXISTS player_role_assignments (
+                server_id TEXT NOT NULL,
+                username TEXT NOT NULL,
+                role_id TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY(server_id, username),
+                FOREIGN KEY(server_id) REFERENCES servers(id) ON DELETE CASCADE,
+                FOREIGN KEY(role_id) REFERENCES server_roles(id) ON DELETE CASCADE
+            );
 
             CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
@@ -467,3 +498,239 @@ impl StagingRepository for SqliteRepository {
         Ok(())
     }
 }
+
+impl RoleRepository for SqliteRepository {
+    fn list_roles(&self, server_id: &str) -> DomainResult<Vec<ServerRole>> {
+        let conn = self.lock_conn()?;
+
+        let query_roles = |c: &Connection| -> DomainResult<Vec<ServerRole>> {
+            let mut stmt = c
+                .prepare(
+                    "SELECT id, server_id, name, slug, color, prefix, is_owner, is_default, permissions_json, updated_at
+                     FROM server_roles
+                     WHERE server_id = ?1
+                     ORDER BY is_owner DESC, is_default ASC, name ASC",
+                )
+                .map_err(|e| DomainError::Storage(format!("Prepare list_roles failed: {e}")))?;
+
+            let rows = stmt
+                .query_map(params![server_id], |row| {
+                    let is_owner_i: i64 = row.get(6)?;
+                    let is_default_i: i64 = row.get(7)?;
+                    let perms_raw: String = row.get(8)?;
+                    let updated_raw: String = row.get(9)?;
+                    let permissions: Vec<String> =
+                        serde_json::from_str(&perms_raw).unwrap_or_default();
+                    Ok(ServerRole {
+                        id: row.get(0)?,
+                        server_id: row.get(1)?,
+                        name: row.get(2)?,
+                        slug: row.get(3)?,
+                        color: row.get(4)?,
+                        prefix: row.get(5)?,
+                        is_owner: is_owner_i != 0,
+                        is_default: is_default_i != 0,
+                        permissions,
+                        updated_at: parse_dt(&updated_raw),
+                    })
+                })
+                .map_err(|e| DomainError::Storage(format!("Query list_roles failed: {e}")))?;
+
+            let mut list = Vec::new();
+            for r in rows {
+                list.push(r.map_err(|e| DomainError::Storage(format!("Role row error: {e}")))?);
+            }
+            Ok(list)
+        };
+
+        let existing = query_roles(&conn)?;
+        if !existing.is_empty() {
+            return Ok(existing);
+        }
+
+        // Auto-seed the default 4-tier roles (Owner, Admin, Moderator, Survival) on first access
+        let defaults = default_roles_for_server(server_id);
+        for role in &defaults {
+            let perms_json = serde_json::to_string(&role.permissions)
+                .map_err(|e| DomainError::Storage(format!("Serialize role perms failed: {e}")))?;
+            conn.execute(
+                "INSERT OR IGNORE INTO server_roles (
+                    id, server_id, name, slug, color, prefix, is_owner, is_default, permissions_json, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    role.id,
+                    role.server_id,
+                    role.name,
+                    role.slug,
+                    role.color,
+                    role.prefix,
+                    i64::from(role.is_owner),
+                    i64::from(role.is_default),
+                    perms_json,
+                    role.updated_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| DomainError::Storage(format!("Seed default roles failed: {e}")))?;
+        }
+
+        query_roles(&conn)
+    }
+
+    fn upsert_role(&self, role: &ServerRole) -> DomainResult<()> {
+        let conn = self.lock_conn()?;
+        let perms_json = serde_json::to_string(&role.permissions)
+            .map_err(|e| DomainError::Storage(format!("Serialize role perms failed: {e}")))?;
+        conn.execute(
+            "INSERT INTO server_roles (
+                id, server_id, name, slug, color, prefix, is_owner, is_default, permissions_json, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                slug = excluded.slug,
+                color = excluded.color,
+                prefix = excluded.prefix,
+                permissions_json = excluded.permissions_json,
+                updated_at = excluded.updated_at",
+            params![
+                role.id,
+                role.server_id,
+                role.name,
+                role.slug,
+                role.color,
+                role.prefix,
+                i64::from(role.is_owner),
+                i64::from(role.is_default),
+                perms_json,
+                role.updated_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| DomainError::Storage(format!("Upsert role failed: {e}")))?;
+        Ok(())
+    }
+
+    fn delete_role(&self, server_id: &str, role_id: &str) -> DomainResult<()> {
+        let conn = self.lock_conn()?;
+        let flags: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT is_owner, is_default FROM server_roles WHERE id = ?1 AND server_id = ?2",
+                params![role_id, server_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| DomainError::Storage(format!("Check role flags failed: {e}")))?;
+
+        let Some((is_owner, is_default)) = flags else {
+            return Err(DomainError::NotFound("Role tidak ditemukan".into()));
+        };
+
+        if is_owner != 0 || is_default != 0 {
+            return Err(DomainError::Validation(
+                "Role bawaan Owner dan Survival tidak dapat dihapus".into(),
+            ));
+        }
+
+        // Reassign any players holding this role back to the server's default Survival role
+        let default_role_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM server_roles WHERE server_id = ?1 AND is_default = 1 LIMIT 1",
+                params![server_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| DomainError::Storage(format!("Lookup default role failed: {e}")))?;
+
+        if let Some(def_id) = default_role_id {
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "UPDATE player_role_assignments SET role_id = ?1, updated_at = ?2 WHERE server_id = ?3 AND role_id = ?4",
+                params![def_id, now, server_id, role_id],
+            )
+            .map_err(|e| DomainError::Storage(format!("Reassign players on role delete failed: {e}")))?;
+        }
+
+        conn.execute(
+            "DELETE FROM server_roles WHERE id = ?1 AND server_id = ?2",
+            params![role_id, server_id],
+        )
+        .map_err(|e| DomainError::Storage(format!("Delete role failed: {e}")))?;
+        Ok(())
+    }
+
+    fn list_player_roles(&self, server_id: &str) -> DomainResult<Vec<PlayerRoleAssignment>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT a.server_id, a.username, a.role_id, r.name, r.slug, r.color, r.is_owner, a.updated_at
+                 FROM player_role_assignments a
+                 INNER JOIN server_roles r ON r.id = a.role_id
+                 WHERE a.server_id = ?1
+                 ORDER BY r.is_owner DESC, a.username COLLATE NOCASE ASC",
+            )
+            .map_err(|e| DomainError::Storage(format!("Prepare list_player_roles failed: {e}")))?;
+
+        let rows = stmt
+            .query_map(params![server_id], |row| {
+                let is_owner_i: i64 = row.get(6)?;
+                let updated_raw: String = row.get(7)?;
+                Ok(PlayerRoleAssignment {
+                    server_id: row.get(0)?,
+                    username: row.get(1)?,
+                    role_id: row.get(2)?,
+                    role_name: row.get(3)?,
+                    role_slug: row.get(4)?,
+                    role_color: row.get(5)?,
+                    is_owner: is_owner_i != 0,
+                    updated_at: parse_dt(&updated_raw),
+                })
+            })
+            .map_err(|e| DomainError::Storage(format!("Query list_player_roles failed: {e}")))?;
+
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(
+                r.map_err(|e| DomainError::Storage(format!("Player role row error: {e}")))?,
+            );
+        }
+        Ok(list)
+    }
+
+    fn assign_player_role(&self, server_id: &str, username: &str, role_id: &str) -> DomainResult<()> {
+        let conn = self.lock_conn()?;
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT id FROM server_roles WHERE id = ?1 AND server_id = ?2",
+                params![role_id, server_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| DomainError::Storage(format!("Verify target role failed: {e}")))?;
+        if exists.is_none() {
+            return Err(DomainError::NotFound(
+                "Role target tidak ditemukan pada server ini".into(),
+            ));
+        }
+
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO player_role_assignments (server_id, username, role_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(server_id, username) DO UPDATE SET
+                role_id = excluded.role_id,
+                updated_at = excluded.updated_at",
+            params![server_id, username, role_id, now],
+        )
+        .map_err(|e| DomainError::Storage(format!("Assign player role failed: {e}")))?;
+        Ok(())
+    }
+
+    fn remove_player_role(&self, server_id: &str, username: &str) -> DomainResult<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM player_role_assignments WHERE server_id = ?1 AND username = ?2",
+            params![server_id, username],
+        )
+        .map_err(|e| DomainError::Storage(format!("Remove player role failed: {e}")))?;
+        Ok(())
+    }
+}
+

@@ -12,6 +12,7 @@ import { NewServerWizard } from './features/servers/NewServerWizard';
 import { OverviewConsoleTab } from './features/console/OverviewConsoleTab';
 import { NetworkPlayersTab } from './features/network/NetworkPlayersTab';
 import { ModsPluginsTab } from './features/mods/ModsPluginsTab';
+import { FilesTab } from './features/files/FilesTab';
 import { WorldsTab } from './features/worlds/WorldsTab';
 import { BackupsDriveTab } from './features/backups/BackupsDriveTab';
 import { ConfigEngineTab } from './features/config/ConfigEngineTab';
@@ -35,7 +36,7 @@ export function App() {
     servers.find((s) => s.instance.id === selectedId) ?? servers[0] ?? null;
 
   return (
-    <div className="h-screen w-screen flex bg-[#0C0D10] text-[#F3F4F6] overflow-hidden">
+    <div className="h-screen w-screen flex studio-canvas text-[#F3F4F6] overflow-hidden">
       <ServerSidebar />
 
       <main className="flex-1 min-w-0 h-full flex flex-col">
@@ -48,10 +49,10 @@ export function App() {
               <AnimatePresence mode="wait">
                 <motion.div
                   key={`${activeServer.instance.id}-${activeTab}`}
-                  initial={{ opacity: 0, y: 4 }}
+                  initial={{ opacity: 0, y: 6 }}
                   animate={{ opacity: 1, y: 0 }}
                   exit={{ opacity: 0, y: -4 }}
-                  transition={{ duration: 0.14 }}
+                  transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
                   className="flex-1 min-h-0 flex flex-col"
                 >
                   {activeTab === 'overview' && (
@@ -62,6 +63,9 @@ export function App() {
                   )}
                   {activeTab === 'mods' && (
                     <ModsPluginsTab server={activeServer} />
+                  )}
+                  {activeTab === 'files' && (
+                    <FilesTab server={activeServer} />
                   )}
                   {activeTab === 'worlds' && (
                     <WorldsTab server={activeServer} />

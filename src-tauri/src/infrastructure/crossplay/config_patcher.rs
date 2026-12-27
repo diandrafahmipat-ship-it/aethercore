@@ -346,8 +346,98 @@ pub fn patch_floodgate_yaml(
         .map_err(|e| DomainError::Config(format!("Serialize Floodgate config.yml failed: {e}")))
 }
 
+/// Returns the platform-appropriate ViaVersion config.yml path inside `server_dir`.
+pub fn viaversion_config_path(server_dir: &Path, engine: ServerEngine) -> PathBuf {
+    if engine.supports_mods() {
+        server_dir.join("config").join("viaversion").join("config.yml")
+    } else {
+        server_dir.join("plugins").join("ViaVersion").join("config.yml")
+    }
+}
+
+/// Returns the platform-appropriate ViaBackwards config.yml path inside `server_dir`.
+pub fn viabackwards_config_path(server_dir: &Path, engine: ServerEngine) -> PathBuf {
+    if engine.supports_mods() {
+        server_dir
+            .join("config")
+            .join("viabackwards")
+            .join("config.yml")
+    } else {
+        server_dir
+            .join("plugins")
+            .join("ViaBackwards")
+            .join("config.yml")
+    }
+}
+
+/// Patches `ViaVersion/config.yml` for rock-solid crafting (`container_click`) stability
+/// across Java 1.8–26.4+, Bedrock (Geyser), TLauncher, and third-party Rust clients:
+/// - `handle-invalid-item-count: true` prevents decode/validation kicks on non-standard item counts.
+/// - `ignore-1_20_5-1_21_4-click-items: true` prevents 1.20.5–1.21.4 item component mismatches on 1.21.5+/26.x servers by forcing clean server inventory resyncs.
+/// - Disables ViaVersion packet-limiter so fast drag-crafting / shift-click / recipe book fills never disconnect players.
+pub fn patch_viaversion_yaml(existing_yaml: &str) -> DomainResult<String> {
+    let mut root: Value = if existing_yaml.trim().is_empty() {
+        Value::Mapping(Mapping::new())
+    } else {
+        serde_yaml::from_str(existing_yaml)
+            .map_err(|e| DomainError::Config(format!("Invalid ViaVersion config.yml: {e}")))?
+    };
+
+    let root_map = ensure_yaml_mapping(&mut root);
+    root_map.insert(
+        Value::String("handle-invalid-item-count".into()),
+        Value::Bool(true),
+    );
+    root_map.insert(
+        Value::String("ignore-1_20_5-1_21_4-click-items".into()),
+        Value::Bool(true),
+    );
+    root_map.insert(
+        Value::String("block-versions".into()),
+        Value::Sequence(Vec::new()),
+    );
+    {
+        let limiter = get_or_insert_mapping(root_map, "packet-limiter");
+        limiter.insert(
+            Value::String("max-per-second".into()),
+            Value::Number(serde_yaml::Number::from(-1)),
+        );
+        limiter.insert(
+            Value::String("sustained-max-per-second".into()),
+            Value::Number(serde_yaml::Number::from(-1)),
+        );
+    }
+
+    serde_yaml::to_string(&root)
+        .map_err(|e| DomainError::Config(format!("Serialize ViaVersion config.yml failed: {e}")))
+}
+
+/// Patches `ViaBackwards/config.yml` so older clients synchronize inventory/crafting clicks cleanly.
+pub fn patch_viabackwards_yaml(existing_yaml: &str) -> DomainResult<String> {
+    let mut root: Value = if existing_yaml.trim().is_empty() {
+        Value::Mapping(Mapping::new())
+    } else {
+        serde_yaml::from_str(existing_yaml)
+            .map_err(|e| DomainError::Config(format!("Invalid ViaBackwards config.yml: {e}")))?
+    };
+
+    let root_map = ensure_yaml_mapping(&mut root);
+    root_map.insert(
+        Value::String("handle-pings-as-inv-acknowledgements".into()),
+        Value::Bool(true),
+    );
+    root_map.insert(
+        Value::String("fix-formatted-text-display-limit".into()),
+        Value::Bool(true),
+    );
+
+    serde_yaml::to_string(&root)
+        .map_err(|e| DomainError::Config(format!("Serialize ViaBackwards config.yml failed: {e}")))
+}
+
 /// Tunes `config/paper-global.yml` chunk-system thread counts based on CPU cores for
-/// lag-free distant-coordinate rendering (Player A & Player B far apart).
+/// lag-free distant-coordinate rendering (Player A & Player B far apart) and relaxes
+/// packet-limiter so rapid drag-crafting / recipe-book / Bedrock bursts never kick players.
 pub fn patch_paper_global_yaml(
     existing_yaml: &str,
     perf: &PerformanceConfig,
@@ -361,21 +451,37 @@ pub fn patch_paper_global_yaml(
     };
 
     let root_map = ensure_yaml_mapping(&mut root);
-    let chunk_sys = get_or_insert_mapping(root_map, "chunk-system");
-    let worker_threads = perf
-        .async_chunk_threads
-        .map(usize::from)
-        .unwrap_or_else(|| (cpu_cores / 2).clamp(2, 8));
-    let io_threads = (worker_threads / 2).clamp(1, 4);
+    {
+        let chunk_sys = get_or_insert_mapping(root_map, "chunk-system");
+        let worker_threads = perf
+            .async_chunk_threads
+            .map(usize::from)
+            .unwrap_or_else(|| (cpu_cores / 2).clamp(2, 8));
+        let io_threads = (worker_threads / 2).clamp(1, 4);
 
-    chunk_sys.insert(
-        Value::String("io-threads".into()),
-        Value::Number(serde_yaml::Number::from(io_threads)),
-    );
-    chunk_sys.insert(
-        Value::String("worker-threads".into()),
-        Value::Number(serde_yaml::Number::from(worker_threads)),
-    );
+        chunk_sys.insert(
+            Value::String("io-threads".into()),
+            Value::Number(serde_yaml::Number::from(io_threads)),
+        );
+        chunk_sys.insert(
+            Value::String("worker-threads".into()),
+            Value::Number(serde_yaml::Number::from(worker_threads)),
+        );
+    }
+
+    {
+        let pkt_lim = get_or_insert_mapping(root_map, "packet-limiter");
+        let all_pkts = get_or_insert_mapping(pkt_lim, "all-packets");
+        all_pkts.insert(Value::String("action".into()), Value::String("KICK".into()));
+        all_pkts.insert(
+            Value::String("interval".into()),
+            Value::Number(serde_yaml::Number::from(7.0)),
+        );
+        all_pkts.insert(
+            Value::String("max-packet-rate".into()),
+            Value::Number(serde_yaml::Number::from(1000.0)),
+        );
+    }
 
     serde_yaml::to_string(&root)
         .map_err(|e| DomainError::Config(format!("Serialize paper-global.yml failed: {e}")))
@@ -410,7 +516,7 @@ pub fn patch_paper_world_defaults_yaml(existing_yaml: &str) -> DomainResult<Stri
     })
 }
 
-/// Writes/synchronizes all managed config files (`server.properties`, Geyser, Floodgate, Paper).
+/// Writes/synchronizes all managed config files (`server.properties`, Geyser, Floodgate, ViaVersion, ViaBackwards, Paper).
 pub fn sync_all_server_configs(server: &ServerInstance, cpu_cores: usize) -> DomainResult<()> {
     let dir = Path::new(&server.server_dir);
     sync_server_properties(server)?;
@@ -446,6 +552,32 @@ pub fn sync_all_server_configs(server: &ServerInstance, cpu_cores: usize) -> Dom
         };
         let patched = patch_floodgate_yaml(&existing, &server.crossplay)?;
         std::fs::write(&fg_path, patched)?;
+    }
+
+    if server.crossplay.enabled && server.crossplay.install_viaversion {
+        let vv_path = viaversion_config_path(dir, server.engine);
+        if let Some(p) = vv_path.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        let existing_vv = if vv_path.exists() {
+            std::fs::read_to_string(&vv_path).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let patched_vv = patch_viaversion_yaml(&existing_vv)?;
+        std::fs::write(&vv_path, patched_vv)?;
+
+        let vb_path = viabackwards_config_path(dir, server.engine);
+        if let Some(p) = vb_path.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        let existing_vb = if vb_path.exists() {
+            std::fs::read_to_string(&vb_path).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let patched_vb = patch_viabackwards_yaml(&existing_vb)?;
+        std::fs::write(&vb_path, patched_vb)?;
     }
 
     if matches!(

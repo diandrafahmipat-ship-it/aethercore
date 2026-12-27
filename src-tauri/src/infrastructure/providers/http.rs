@@ -13,7 +13,7 @@ use tokio::task::JoinSet;
 
 use crate::domain::error::{DomainError, DomainResult};
 
-const USER_AGENT: &str = "AetherCore/1.0.5 (https://github.com/diandrafahmipat-ship-it/aethercore)";
+const USER_AGENT: &str = "AetherCore/1.0.6 (https://github.com/diandrafahmipat-ship-it/aethercore)";
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(120);
 const PARALLEL_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB
 const PARALLEL_STREAMS: usize = 6;

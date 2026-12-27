@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { api, formatIpcError, isTauriRuntime } from '../services/api';
+import { soundEngine } from '../services/soundEngine';
 import type {
   BackupProgressEvent,
   ConsoleLogLine,
@@ -16,6 +17,7 @@ export type WorkspaceTab =
   | 'overview'
   | 'network'
   | 'mods'
+  | 'files'
   | 'worlds'
   | 'backups'
   | 'config';
@@ -100,6 +102,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   toasts: [],
 
   setSelectedServerId: (id) => {
+    if (id !== get().selectedServerId) {
+      soundEngine.playClick();
+    }
     set({ selectedServerId: id });
     if (id && isTauriRuntime()) {
       void get().loadServerConsole(id);
@@ -107,8 +112,16 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
   },
 
-  setActiveTab: (tab) => set({ activeTab: tab }),
-  setWizardOpen: (open) => set({ wizardOpen: open }),
+  setActiveTab: (tab) => {
+    if (tab !== get().activeTab) {
+      soundEngine.playTabSwitch();
+    }
+    set({ activeTab: tab });
+  },
+  setWizardOpen: (open) => {
+    if (open) soundEngine.playClick();
+    set({ wizardOpen: open });
+  },
   setTourOpen: (open) => set({ tourOpen: open }),
   completeTour: () => {
     try {
@@ -118,6 +131,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     } catch {
       // ignore storage errors
     }
+    soundEngine.playSuccess();
     set({ tourOpen: false });
   },
 
@@ -191,12 +205,19 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       };
     }),
 
-  applyServerStatus: (serverId, status) =>
+  applyServerStatus: (serverId, status) => {
+    const prev = get().servers.find((s) => s.instance.id === serverId)?.status;
+    if (status === 'online' && prev !== 'online') {
+      soundEngine.playSuccess();
+    } else if (status === 'crashed' && prev !== 'crashed') {
+      soundEngine.playError();
+    }
     set((state) => ({
       servers: state.servers.map((s) =>
         s.instance.id === serverId ? { ...s, status } : s,
       ),
-    })),
+    }));
+  },
 
   setHostTelemetry: (telemetry) => set({ hostTelemetry: telemetry }),
 
@@ -243,6 +264,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     })),
 
   pushToast: (tone, title, detail) => {
+    if (tone === 'error') {
+      soundEngine.playError();
+    } else if (tone === 'success') {
+      soundEngine.playSuccess();
+    }
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     set((state) => ({
       toasts: [...state.toasts.slice(-4), { id, tone, title, detail }],

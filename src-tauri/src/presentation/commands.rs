@@ -4,9 +4,13 @@ use std::sync::Arc;
 use tauri::State;
 
 use crate::application::app_service::AppService;
+use crate::application::file_service::{FileUploadResult, ServerFileEntry};
 use crate::domain::backup::{BackupRecord, BackupTrigger, CloudBackupItem, GoogleDriveConfig};
 use crate::domain::error::IpcError;
-use crate::domain::mods::{AddonSource, InstalledAddon, RemoteAddon, StagedOperation};
+use crate::domain::mods::{
+    AddonSource, InstalledAddon, RemoteAddon, RemoteAddonVersion, StagedOperation,
+};
+use crate::domain::roles::{RoleSyncReport, ServerRole, ServerRolesState, UpsertRoleRequest};
 use crate::domain::server::{CreateServerRequest, ServerEngine, ServerInstance, ServerSummary};
 use crate::domain::telemetry::{
     ConsoleLogLine, HostTelemetry, JavaRuntimeInfo, ServerMetrics, TunnelStatus,
@@ -177,6 +181,86 @@ pub async fn player_action(
 }
 
 #[tauri::command]
+pub async fn get_server_roles_state(
+    svc: State<'_, Arc<AppService>>,
+    server_id: String,
+) -> CmdResult<ServerRolesState> {
+    svc.get_server_roles_state(&server_id).map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn upsert_server_role(
+    svc: State<'_, Arc<AppService>>,
+    server_id: String,
+    request: UpsertRoleRequest,
+) -> CmdResult<ServerRole> {
+    svc.upsert_server_role(&server_id, request)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn delete_server_role(
+    svc: State<'_, Arc<AppService>>,
+    server_id: String,
+    role_id: String,
+) -> CmdResult<()> {
+    svc.delete_server_role(&server_id, &role_id)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn assign_player_role(
+    svc: State<'_, Arc<AppService>>,
+    server_id: String,
+    username: String,
+    role_id: String,
+) -> CmdResult<RoleSyncReport> {
+    svc.assign_player_role(&server_id, &username, &role_id)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn remove_player_role(
+    svc: State<'_, Arc<AppService>>,
+    server_id: String,
+    username: String,
+) -> CmdResult<RoleSyncReport> {
+    svc.remove_player_role(&server_id, &username)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn sync_server_roles(
+    svc: State<'_, Arc<AppService>>,
+    server_id: String,
+) -> CmdResult<RoleSyncReport> {
+    svc.sync_server_roles(&server_id).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn install_luckperms(
+    svc: State<'_, Arc<AppService>>,
+    server_id: String,
+) -> CmdResult<AddonMutationResultDto> {
+    let staged = svc
+        .install_luckperms(&server_id)
+        .await
+        .map_err(IpcError::from)?;
+    Ok(AddonMutationResultDto {
+        staged,
+        message: if staged {
+            "LuckPerms masuk Staging Queue — klik Apply on Safe Restart untuk mengaktifkan izin role.".into()
+        } else {
+            "LuckPerms berhasil dipasang! Sistem role siap digunakan saat server menyala.".into()
+        },
+    })
+}
+
+#[tauri::command]
 pub async fn get_tunnel_status(
     svc: State<'_, Arc<AppService>>,
     server_id: String,
@@ -243,16 +327,49 @@ pub async fn discard_staged_operation(
         .map_err(Into::into)
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn search_remote_addons(
     svc: State<'_, Arc<AppService>>,
     server_id: String,
     query: String,
     source: AddonSource,
+    exact_version_only: Option<bool>,
+    category: Option<String>,
+    offset: Option<u32>,
+    limit: Option<u32>,
 ) -> CmdResult<Vec<RemoteAddon>> {
-    svc.search_remote_addons(&server_id, &query, source)
-        .await
-        .map_err(Into::into)
+    svc.search_remote_addons(
+        &server_id,
+        &query,
+        source,
+        exact_version_only.unwrap_or(false),
+        category.as_deref(),
+        offset.unwrap_or(0),
+        limit.unwrap_or(20),
+    )
+    .await
+    .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn list_remote_addon_versions(
+    svc: State<'_, Arc<AppService>>,
+    server_id: String,
+    source: AddonSource,
+    project_id: String,
+    title: String,
+    exact_version_only: Option<bool>,
+) -> CmdResult<Vec<RemoteAddonVersion>> {
+    svc.list_remote_addon_versions(
+        &server_id,
+        source,
+        &project_id,
+        &title,
+        exact_version_only.unwrap_or(false),
+    )
+    .await
+    .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -273,6 +390,42 @@ pub async fn install_remote_addon(
             format!("{title} staged cleanly — will apply on Safe Restart.")
         } else {
             format!("{title} installed successfully.")
+        },
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn install_remote_addon_version(
+    svc: State<'_, Arc<AppService>>,
+    server_id: String,
+    source: AddonSource,
+    project_id: String,
+    version_id: String,
+    title: String,
+    download_url: String,
+    filename: String,
+    sha256: Option<String>,
+) -> CmdResult<AddonMutationResultDto> {
+    let staged = svc
+        .install_remote_addon_version(
+            &server_id,
+            source,
+            &project_id,
+            &version_id,
+            &title,
+            &download_url,
+            &filename,
+            sha256.as_deref(),
+        )
+        .await
+        .map_err(IpcError::from)?;
+    Ok(AddonMutationResultDto {
+        staged,
+        message: if staged {
+            format!("{filename} masuk Staging Queue — klik Apply on Safe Restart untuk mengaktifkan.")
+        } else {
+            format!("{filename} berhasil dipasang!")
         },
     })
 }
@@ -572,3 +725,90 @@ pub async fn write_config_file(
     svc.write_config_file(&server_id, &relative_path, &content)
         .map_err(Into::into)
 }
+
+#[tauri::command]
+pub async fn list_server_files(
+    svc: State<'_, Arc<AppService>>,
+    server_id: String,
+    rel_dir: Option<String>,
+) -> CmdResult<Vec<ServerFileEntry>> {
+    svc.list_server_files(&server_id, rel_dir.as_deref().unwrap_or(""))
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn create_server_directory(
+    svc: State<'_, Arc<AppService>>,
+    server_id: String,
+    rel_path: String,
+) -> CmdResult<()> {
+    svc.create_server_directory(&server_id, &rel_path)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn read_server_text_file(
+    svc: State<'_, Arc<AppService>>,
+    server_id: String,
+    rel_path: String,
+) -> CmdResult<String> {
+    svc.read_server_text_file(&server_id, &rel_path)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn write_server_text_file(
+    svc: State<'_, Arc<AppService>>,
+    server_id: String,
+    rel_path: String,
+    content: String,
+) -> CmdResult<()> {
+    svc.write_server_text_file(&server_id, &rel_path, &content)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn rename_server_entry(
+    svc: State<'_, Arc<AppService>>,
+    server_id: String,
+    old_rel_path: String,
+    new_name: String,
+) -> CmdResult<String> {
+    svc.rename_server_entry(&server_id, &old_rel_path, &new_name)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn delete_server_entry(
+    svc: State<'_, Arc<AppService>>,
+    server_id: String,
+    rel_path: String,
+) -> CmdResult<()> {
+    svc.delete_server_entry(&server_id, &rel_path)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn upload_files_to_server_dir(
+    svc: State<'_, Arc<AppService>>,
+    server_id: String,
+    rel_dir: String,
+    source_paths: Vec<String>,
+) -> CmdResult<FileUploadResult> {
+    let paths: Vec<PathBuf> = source_paths.into_iter().map(PathBuf::from).collect();
+    svc.upload_files_to_server_dir(&server_id, &rel_dir, &paths)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn open_server_folder_in_os(
+    svc: State<'_, Arc<AppService>>,
+    server_id: String,
+    rel_dir: Option<String>,
+) -> CmdResult<()> {
+    svc.open_server_folder_in_os(&server_id, rel_dir.as_deref().unwrap_or(""))
+        .map_err(Into::into)
+}
+

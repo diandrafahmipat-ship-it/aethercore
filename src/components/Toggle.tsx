@@ -1,3 +1,5 @@
+import { soundEngine } from '../services/soundEngine';
+
 interface ToggleProps {
   checked: boolean;
   onChange: (checked: boolean) => void;
@@ -36,15 +38,21 @@ export function Toggle({
         role="switch"
         aria-checked={checked}
         disabled={disabled}
-        onClick={() => !disabled && onChange(!checked)}
-        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors duration-150 ${
+        onClick={() => {
+          if (!disabled) {
+            const next = !checked;
+            soundEngine.playToggle(next);
+            onChange(next);
+          }
+        }}
+        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors duration-200 ${
           checked
             ? 'bg-emerald-500/80 border-emerald-400/40'
             : 'bg-[#1B1E25] border-white/10'
         }`}
       >
         <span
-          className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform duration-150 ${
+          className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform duration-200 ${
             checked ? 'translate-x-4' : 'translate-x-0.5'
           }`}
         />

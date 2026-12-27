@@ -9,23 +9,24 @@
 
 | If your task involves... | Start by reading this `README.md` |
 |---|---|
-| Core entities, ports, security guards, domain errors | `src-tauri/src/domain/README.md` |
-| Server lifecycle, watchdog, hot-staging, backup orchestration, worlds | `src-tauri/src/application/README.md` |
-| JVM runner, Eclipse Temurin JDK auto-downloader, GC flags, anti-sleep | `src-tauri/src/infrastructure/process/README.md` |
-| Engine APIs (Paper/Purpur/Folia/Fabric/Forge/NeoForge/Spigot/Vanilla), Modrinth, Hangar | `src-tauri/src/infrastructure/providers/README.md` |
-| GeyserMC, Floodgate, ViaVersion, SkinsRestorer, YAML/`.properties` patcher | `src-tauri/src/infrastructure/crossplay/README.md` |
+| Core entities, roles (`Owner`/`Admin`/`Survival`), ports, security guards, domain errors | `src-tauri/src/domain/README.md` |
+| Server lifecycle, watchdog, hot-staging, backup orchestration, Aternos file manager, worlds | `src-tauri/src/application/README.md` |
+| JVM runner, Eclipse Temurin/Zulu JRE auto-downloader, GC flags, anti-sleep | `src-tauri/src/infrastructure/process/README.md` |
+| Engine APIs (Paper/Purpur/Folia/Fabric/Forge/NeoForge/Spigot/Vanilla), Modrinth, Hangar, Spiget | `src-tauri/src/infrastructure/providers/README.md` |
+| GeyserMC, Floodgate, ViaVersion (stable auto-heal), LuckPerms, SkinsRestorer, YAML/`.properties` patcher | `src-tauri/src/infrastructure/crossplay/README.md` |
 | Playit.gg agent manager, UPnP IGD TCP+UDP mapping, port/latency checker | `src-tauri/src/infrastructure/networking/README.md` |
 | Zstd/Zip archiver, retention pruner, OS keyring vault, Google Drive OAuth2 PKCE | `src-tauri/src/infrastructure/backup/README.md` |
-| SQLite schema, WAL storage, CRUD repositories | `src-tauri/src/infrastructure/storage/README.md` |
+| SQLite schema, WAL storage, CRUD repositories (including `server_roles`) | `src-tauri/src/infrastructure/storage/README.md` |
 | Real-time CPU/RAM/Disk/Thermal monitor & Minecraft/Chunky/TPS log parser | `src-tauri/src/infrastructure/telemetry/README.md` |
 | Tauri IPC commands, event names (`aethercore://*`), system tray | `src-tauri/src/presentation/README.md` |
-| Frontend IPC contracts & Tauri invoke wrappers | `src/services/README.md` |
+| Frontend IPC contracts, Tauri invoke wrappers & soothing Web Audio engine | `src/services/README.md` |
 | Frontend Zustand state & live event wiring | `src/stores/README.md` & `src/hooks/README.md` |
 | Reusable Warm Obsidian minimalist UI primitives | `src/components/README.md` |
-| Server sidebar, header, 3-step creation wizard | `src/features/servers/README.md` |
-| Connection Share Card, Chunky bar, virtualized console | `src/features/console/README.md` |
-| Tunnel manager, port checks, live Bedrock/Java players | `src/features/network/README.md` |
-| Modrinth/Hangar browser, curated tools, live Hot-Staging queue | `src/features/mods/README.md` |
+| Server sidebar (with audio controls), header, 3-step creation wizard | `src/features/servers/README.md` |
+| Connection Share Card, Chunky bar, virtualized console, Copy All Logs | `src/features/console/README.md` |
+| Tunnel manager, port checks, live players & Owner/Admin/Survival Role Manager | `src/features/network/README.md` |
+| Visual Modrinth/Hangar/SpigotMC storefront, version picker, curated tools, Hot-Staging | `src/features/mods/README.md` |
+| Aternos-style full Server File Manager & inline text/YAML editor | `src/features/files/README.md` |
 | World switcher, creator, importer/exporter, Nether/End reset | `src/features/worlds/README.md` |
 | Local hot-backups & Google Drive Cloud Backup UI | `src/features/backups/README.md` |
 | Managed JDK provisioner, Cross-Play/JVM/Watchdog settings, raw editor | `src/features/config/README.md` |

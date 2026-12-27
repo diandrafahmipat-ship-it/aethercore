@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { motion } from 'framer-motion';
 import {
   Coffee,
   Copy,
@@ -7,8 +8,12 @@ import {
   Moon,
   Plus,
   Trash2,
+  Volume2,
+  VolumeX,
+  Waves,
 } from 'lucide-react';
 import { api, formatIpcError } from '../../services/api';
+import { soundEngine } from '../../services/soundEngine';
 import { useStudioStore } from '../../stores/useStudioStore';
 import { Button } from '../../components/Button';
 import { StatusDot } from '../../components/StatusDot';
@@ -26,6 +31,15 @@ export function ServerSidebar() {
   const pushToast = useStudioStore((s) => s.pushToast);
 
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [soundEnabled, setSoundEnabled] = useState(() => soundEngine.isEnabled());
+  const [ambientEnabled, setAmbientEnabled] = useState(() => soundEngine.isAmbientEnabled());
+
+  useEffect(() => {
+    return soundEngine.subscribe(() => {
+      setSoundEnabled(soundEngine.isEnabled());
+      setAmbientEnabled(soundEngine.isAmbientEnabled());
+    });
+  }, []);
 
   const bestJava = javaRuntimes[0];
 
@@ -60,11 +74,11 @@ export function ServerSidebar() {
   };
 
   return (
-    <aside className="w-[252px] shrink-0 h-full bg-[#0F1116] border-r border-white/[0.07] flex flex-col">
+    <aside className="w-[252px] shrink-0 h-full bg-[#0F1116]/95 border-r border-white/[0.07] flex flex-col">
       {/* Brand header */}
       <div className="h-14 px-4 flex items-center justify-between border-b border-white/[0.07]">
         <div className="flex items-center gap-2.5">
-          <div className="h-6 w-6 rounded-md bg-[#1B1E25] border border-white/10 flex items-center justify-center">
+          <div className="h-6 w-6 rounded-md bg-[#1B1E25] border border-white/10 flex items-center justify-center shadow-xs">
             <div className="h-2.5 w-2.5 rounded-[2px] bg-emerald-500 rotate-45" />
           </div>
           <div>
@@ -72,7 +86,7 @@ export function ServerSidebar() {
               AetherCore
             </div>
             <div className="text-[10px] text-[#6B7280] font-mono mt-0.5">
-              STUDIO v1.0.5
+              STUDIO v1.0.6
             </div>
           </div>
         </div>
@@ -113,10 +127,17 @@ export function ServerSidebar() {
                 }}
                 className={`group relative rounded-lg px-2.5 py-2 transition-colors cursor-pointer ${
                   active
-                    ? 'bg-[#1B1E25] border border-white/[0.09]'
+                    ? 'bg-[#1B1E25] border border-white/[0.11]'
                     : 'hover:bg-white/[0.03] border border-transparent'
                 }`}
               >
+                {active && (
+                  <motion.span
+                    layoutId="active-server-accent"
+                    transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+                    className="absolute left-0 top-2 bottom-2 w-[2.5px] rounded-r-full bg-emerald-400"
+                  />
+                )}
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
                     <StatusDot status={item.status} />
@@ -195,11 +216,48 @@ export function ServerSidebar() {
         </div>
       )}
 
-      {/* Host Telemetry & Runtime Footer */}
+      {/* Host Telemetry, Audio Calm Controls & Runtime Footer */}
       <div
         data-tour="sidebar-telemetry"
-        className="p-3 border-t border-white/[0.07] bg-[#0C0D10]/70 space-y-2"
+        className="p-3 border-t border-white/[0.07] bg-[#0C0D10]/70 space-y-2.5"
       >
+        {/* Soothing Interface Audio Bar */}
+        <div className="flex items-center justify-between gap-1.5 bg-[#14161B] border border-white/[0.06] rounded-lg px-2 py-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              const next = !soundEnabled;
+              soundEngine.setEnabled(next);
+              if (next) soundEngine.playToggle(true);
+            }}
+            className={`inline-flex items-center gap-1.5 text-[11px] font-medium cursor-pointer transition-colors ${
+              soundEnabled ? 'text-emerald-400' : 'text-[#6B7280] hover:text-[#9CA3AF]'
+            }`}
+            title={soundEnabled ? 'Matikan efek suara antarmuka' : 'Aktifkan efek suara menenangkan'}
+          >
+            {soundEnabled ? (
+              <Volume2 className="h-3.5 w-3.5" />
+            ) : (
+              <VolumeX className="h-3.5 w-3.5" />
+            )}
+            <span>{soundEnabled ? 'Suara UI' : 'Hening'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => soundEngine.setAmbientEnabled(!ambientEnabled)}
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-medium cursor-pointer transition-all border ${
+              ambientEnabled
+                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                : 'bg-[#0E1014] text-[#9CA3AF] border-white/[0.07] hover:text-[#E5E7EB]'
+            }`}
+            title="Putar suara latar ambient hangat & menenangkan saat mengelola server"
+          >
+            <Waves className={`h-3 w-3 ${ambientEnabled ? 'animate-pulse' : ''}`} />
+            <span>{ambientEnabled ? 'Ambient On' : 'Ambient'}</span>
+          </button>
+        </div>
+
         <div className="flex items-center justify-between text-[11px]">
           <span className="text-[#9CA3AF] flex items-center gap-1.5">
             <Coffee className="h-3.5 w-3.5 text-[#6B7280]" />

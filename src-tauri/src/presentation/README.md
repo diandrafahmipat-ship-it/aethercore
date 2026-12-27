@@ -19,7 +19,7 @@ Thin Tauri v2 IPC boundary exposing typed commands, structured event emission (`
 
 ## 5. File Map
 - `mod.rs` — Exports presentation submodules.
-- `commands.rs` — 50+ typed Tauri IPC commands for servers, lifecycle, networking, mods, worlds, backups, Drive, and configs.
+- `commands.rs` — 70+ typed Tauri IPC commands for servers, lifecycle, roles/permissions, networking, mods/versions, Aternos file manager, worlds, backups, Drive, and configs.
 - `events.rs` — `TauriEventSink` adapter and `aethercore://*` event constants.
 - `dto.rs` — Thin camelCase IPC DTO wrappers.
 - `tray.rs` — Cross-platform System Tray menu and left-click restore handler.

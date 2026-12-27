@@ -1,7 +1,9 @@
 import { useState } from 'react';
+import { motion } from 'framer-motion';
 import {
   AlertCircle,
   CloudUpload,
+  FolderOpen,
   Globe,
   HardDrive,
   Layers,
@@ -15,6 +17,7 @@ import {
   Wifi,
 } from 'lucide-react';
 import { api, formatIpcError } from '../../services/api';
+import { soundEngine } from '../../services/soundEngine';
 import type { ServerSummary } from '../../services/types';
 import { useStudioStore, type WorkspaceTab } from '../../stores/useStudioStore';
 import { Button } from '../../components/Button';
@@ -26,8 +29,9 @@ interface ServerHeaderProps {
 
 const TABS: Array<{ id: WorkspaceTab; label: string; icon: typeof Terminal }> = [
   { id: 'overview', label: 'Overview & Console', icon: Terminal },
-  { id: 'network', label: 'Network & Players', icon: Wifi },
+  { id: 'network', label: 'Network, Players & Roles', icon: Wifi },
   { id: 'mods', label: 'Mods & Plugins', icon: Layers },
+  { id: 'files', label: 'Files', icon: FolderOpen },
   { id: 'worlds', label: 'Worlds', icon: Globe },
   { id: 'backups', label: 'Backups & Drive', icon: CloudUpload },
   { id: 'config', label: 'Config & Engine', icon: Settings },
@@ -54,6 +58,9 @@ export function ServerHeader({ server }: ServerHeaderProps) {
 
   const runAction = async (kind: 'start' | 'stop' | 'restart' | 'kill') => {
     setBusyAction(kind);
+    if (kind === 'start' || kind === 'restart') {
+      soundEngine.playStart();
+    }
     try {
       const id = server.instance.id;
       if (kind === 'start') await api.startServer(id);
@@ -70,7 +77,7 @@ export function ServerHeader({ server }: ServerHeaderProps) {
   };
 
   return (
-    <header className="shrink-0 bg-[#0F1116] border-b border-white/[0.07]">
+    <header className="shrink-0 bg-[#0F1116]/90 backdrop-blur-xs border-b border-white/[0.07]">
       {/* Primary Action Bar */}
       <div className="px-6 py-3.5 flex items-center justify-between gap-4">
         <div className="min-w-0 flex items-center gap-3">
@@ -132,6 +139,7 @@ export function ServerHeader({ server }: ServerHeaderProps) {
             <Button
               variant="emerald"
               size="sm"
+              silent
               disabled={busyAction !== null || isTransitioning}
               icon={
                 busyAction === 'start' ? (
@@ -149,6 +157,7 @@ export function ServerHeader({ server }: ServerHeaderProps) {
               <Button
                 variant="secondary"
                 size="sm"
+                silent
                 disabled={busyAction !== null}
                 icon={<RotateCw className="h-3.5 w-3.5" />}
                 onClick={() => void runAction('restart')}
@@ -177,7 +186,7 @@ export function ServerHeader({ server }: ServerHeaderProps) {
         </div>
       </div>
 
-      {/* Workspace Tabs */}
+      {/* Workspace Tabs with Smooth Sliding Indicator */}
       <nav className="px-6 flex items-center gap-1 overflow-x-auto">
         {TABS.map((tab) => {
           const Icon = tab.icon;
@@ -199,7 +208,11 @@ export function ServerHeader({ server }: ServerHeaderProps) {
                 </span>
               )}
               {active && (
-                <span className="absolute left-2 right-2 bottom-0 h-[2px] rounded-full bg-[#F3F4F6]" />
+                <motion.span
+                  layoutId="active-workspace-tab"
+                  transition={{ type: 'spring', stiffness: 460, damping: 34 }}
+                  className="absolute left-2 right-2 bottom-0 h-[2px] rounded-full bg-emerald-400"
+                />
               )}
             </button>
           );

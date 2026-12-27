@@ -1,6 +1,7 @@
 use crate::domain::backup::{BackupRecord, GoogleDriveConfig};
 use crate::domain::error::DomainResult;
 use crate::domain::mods::StagedOperation;
+use crate::domain::roles::{PlayerRoleAssignment, ServerRole};
 use crate::domain::server::ServerInstance;
 
 /// Persistence port for ServerInstance records.
@@ -33,6 +34,16 @@ pub trait StagingRepository: Send + Sync {
     fn insert_staged(&self, op: &StagedOperation) -> DomainResult<()>;
     fn remove_staged(&self, op_id: &str) -> DomainResult<()>;
     fn clear_staged(&self, server_id: &str) -> DomainResult<()>;
+}
+
+/// Persistence port for server roles (Owner, Admin, Moderator, Survival, custom) and player assignments.
+pub trait RoleRepository: Send + Sync {
+    fn list_roles(&self, server_id: &str) -> DomainResult<Vec<ServerRole>>;
+    fn upsert_role(&self, role: &ServerRole) -> DomainResult<()>;
+    fn delete_role(&self, server_id: &str, role_id: &str) -> DomainResult<()>;
+    fn list_player_roles(&self, server_id: &str) -> DomainResult<Vec<PlayerRoleAssignment>>;
+    fn assign_player_role(&self, server_id: &str, username: &str, role_id: &str) -> DomainResult<()>;
+    fn remove_player_role(&self, server_id: &str, username: &str) -> DomainResult<()>;
 }
 
 /// Secure secret storage port backed by OS keyring with encrypted vault fallback.

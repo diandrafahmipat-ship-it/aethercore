@@ -2,7 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   Activity,
+  AlertTriangle,
   Check,
+  ClipboardCopy,
   Compass,
   Copy,
   Cpu,
@@ -18,11 +20,13 @@ import {
   Wifi,
 } from 'lucide-react';
 import { api, formatIpcError, isTauriRuntime } from '../../services/api';
+import { soundEngine } from '../../services/soundEngine';
 import type { LogLevel, ServerSummary } from '../../services/types';
 import { useStudioStore } from '../../stores/useStudioStore';
 import { Button } from '../../components/Button';
 import { MetricCard } from '../../components/MetricCard';
 import { formatDuration } from '../../components/format';
+import { copyTextWithFallback, formatDiagnosticLogReport } from './logExport';
 
 interface OverviewConsoleTabProps {
   server: ServerSummary;
@@ -78,6 +82,11 @@ export function OverviewConsoleTab({ server }: OverviewConsoleTabProps) {
     });
   }, [logs, filterLevel, searchTerm]);
 
+  const errorWarnCount = useMemo(
+    () => logs.filter((l) => l.level === 'ERROR' || l.level === 'WARN').length,
+    [logs],
+  );
+
   const parentRef = useRef<HTMLDivElement | null>(null);
   const virtualizer = useVirtualizer({
     count: filteredLogs.length,
@@ -113,12 +122,33 @@ export function OverviewConsoleTab({ server }: OverviewConsoleTabProps) {
     server.instance.crossplay.bedrockPort;
 
   const copyText = async (key: string, value: string) => {
-    try {
-      await navigator.clipboard.writeText(value);
+    const ok = await copyTextWithFallback(value);
+    if (ok) {
+      soundEngine.playCopy();
       setCopiedKey(key);
-      window.setTimeout(() => setCopiedKey(null), 1500);
-    } catch {
-      pushToast('warning', 'Clipboard unavailable', value);
+      window.setTimeout(() => setCopiedKey(null), 1600);
+    } else {
+      pushToast('warning', 'Clipboard unavailable', value.slice(0, 120));
+    }
+  };
+
+  const handleCopyAllLogs = async (onlyErrors = false) => {
+    const report = formatDiagnosticLogReport(server, logs, onlyErrors);
+    const key = onlyErrors ? 'copy-errors' : 'copy-all-logs';
+    const ok = await copyTextWithFallback(report);
+    if (ok) {
+      soundEngine.playCopy();
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey(null), 1800);
+      pushToast(
+        'success',
+        onlyErrors ? 'Log Error/Warn disalin!' : 'Seluruh log konsol disalin!',
+        onlyErrors
+          ? `${errorWarnCount} baris peringatan/error + info server siap ditempel.`
+          : `${logs.length} baris log + info server siap ditempel untuk pelaporan.`,
+      );
+    } else {
+      pushToast('error', 'Gagal menyalin log', 'Gunakan tombol Export untuk menyimpan file log.');
     }
   };
 
@@ -454,6 +484,40 @@ export function OverviewConsoleTab({ server }: OverviewConsoleTabProps) {
               />
               Follow
             </label>
+            {errorWarnCount > 0 && (
+              <Button
+                variant="amber"
+                size="xs"
+                silent
+                icon={
+                  copiedKey === 'copy-errors' ? (
+                    <Check className="h-3 w-3 text-emerald-400" />
+                  ) : (
+                    <AlertTriangle className="h-3 w-3" />
+                  )
+                }
+                onClick={() => void handleCopyAllLogs(true)}
+                title="Salin semua baris WARN & ERROR beserta info server untuk pelaporan cepat"
+              >
+                {copiedKey === 'copy-errors' ? 'Disalin!' : `Salin Error (${errorWarnCount})`}
+              </Button>
+            )}
+            <Button
+              variant="emerald"
+              size="xs"
+              silent
+              icon={
+                copiedKey === 'copy-all-logs' ? (
+                  <Check className="h-3 w-3" />
+                ) : (
+                  <ClipboardCopy className="h-3 w-3" />
+                )
+              }
+              onClick={() => void handleCopyAllLogs(false)}
+              title="Salin seluruh log konsol & info server sekaligus ke clipboard"
+            >
+              {copiedKey === 'copy-all-logs' ? 'Tersalin!' : 'Salin Semua Log'}
+            </Button>
             <Button
               variant="ghost"
               size="xs"

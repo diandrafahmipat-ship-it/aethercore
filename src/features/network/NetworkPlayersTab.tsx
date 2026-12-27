@@ -18,6 +18,7 @@ import { api, formatIpcError } from '../../services/api';
 import type { NetworkMode, PortCheckReport, ServerSummary } from '../../services/types';
 import { useStudioStore } from '../../stores/useStudioStore';
 import { Button } from '../../components/Button';
+import { RolesPermissionsPanel } from './RolesPermissionsPanel';
 
 interface NetworkPlayersTabProps {
   server: ServerSummary;
@@ -446,6 +447,9 @@ export function NetworkPlayersTab({ server }: NetworkPlayersTabProps) {
           </div>
         )}
       </section>
+
+      {/* Role & Permission System (Owner, Admin, Moderator, Survival & Custom) */}
+      <RolesPermissionsPanel server={server} onlinePlayers={players} />
     </div>
   );
 }

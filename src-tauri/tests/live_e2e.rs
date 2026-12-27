@@ -294,6 +294,36 @@ async fn live_e2e_paper_26_3_java_25_port_guard_crossplay_and_playit() {
         "Playit.gg v2.1.1 must emit a valid https://playit.gg/claim/... link! Got: {tunnel:?}"
     );
 
+    // 8b. Verify NO unstable Via SNAPSHOT jars were installed, and LuckPerms + Role System sync live!
+    let plugins_dir = std::path::Path::new(&updated.server_dir).join("plugins");
+    let jar_names: Vec<String> = std::fs::read_dir(&plugins_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    println!("[E2E] Installed plugin jars: {jar_names:?}");
+    assert!(
+        !jar_names.iter().any(|n| {
+            let l = n.to_ascii_lowercase();
+            (l.starts_with("viaversion") || l.starts_with("viabackwards") || l.starts_with("viarewind"))
+                && l.contains("snapshot")
+        }),
+        "ViaVersion suite MUST install STABLE releases (never SNAPSHOT): {jar_names:?}"
+    );
+    let roles_state = service.get_server_roles_state(&created.id).unwrap();
+    assert!(
+        roles_state.luckperms_installed,
+        "LuckPerms must be installed by default for Owner/Admin role permissions"
+    );
+    let owner_role = roles_state.roles.iter().find(|r| r.is_owner).unwrap();
+    let sync_report = service
+        .assign_player_role(&created.id, "E2EOwner", &owner_role.id)
+        .await
+        .unwrap();
+    println!("[E2E] Role Sync Report: {sync_report:?}");
+    assert!(sync_report.applied_live);
+    assert!(sync_report.commands_dispatched > 0);
+
     // 9. Clean shutdown
     service.stop_server(&created.id).await.unwrap();
     drop(preflight_blocker);

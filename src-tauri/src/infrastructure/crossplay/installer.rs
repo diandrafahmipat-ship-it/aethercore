@@ -171,6 +171,14 @@ where
         });
     }
 
+    // Role & Permission Engine (LuckPerms) for Owner / Admin / Custom Roles
+    if engine.supports_plugins() {
+        specs.push(SuiteDownloadSpec::ModrinthSlug {
+            label: "LuckPerms (Sistem Role Owner & Admin)".into(),
+            slug: "luckperms".into(),
+        });
+    }
+
     let total = specs.len();
     if total == 0 {
         return Ok(CrossPlayInstallOutcome {
@@ -264,7 +272,7 @@ where
                     cb_c(CrossPlayProgressUpdate {
                         completed: completed_c.load(Ordering::Relaxed),
                         total,
-                        current_item: format!("Mencari versi terbaru {label}..."),
+                        current_item: format!("Mencari rilis stabil terbaru {label}..."),
                         speed_bps: speed_c.load(Ordering::Relaxed),
                     });
                     match resolve_modrinth_latest_version(&http_c, &slug, engine, &mc_ver_c).await {
@@ -371,7 +379,95 @@ fn is_fresh_cache(path: &PathBuf, max_age_secs: u64) -> bool {
         .is_some_and(|age| age.as_secs() < max_age_secs)
 }
 
-/// One-click curated performance/map plugin installer (Chunky, Distant Horizons, BlueMap, Squaremap).
+/// Detects unstable `-SNAPSHOT.jar` ViaVersion/ViaBackwards/ViaRewind builds on existing servers
+/// and replaces them with verified STABLE releases to prevent crafting (`container_click`) crashes.
+pub async fn heal_unstable_via_snapshots(
+    http: &HttpClient,
+    server_dir: &Path,
+    cache_dir: &Path,
+    engine: ServerEngine,
+    mc_version: &str,
+) -> DomainResult<Vec<String>> {
+    let addon_dir = server_dir.join(engine.addon_folder());
+    if !addon_dir.exists() {
+        return Ok(Vec::new());
+    }
+    tokio::fs::create_dir_all(cache_dir).await?;
+
+    let via_targets = [
+        ("viaversion", "viaversion"),
+        ("viabackwards", "viabackwards"),
+        ("viarewind", "viarewind"),
+    ];
+    let mut healed = Vec::new();
+
+    for (prefix, slug) in via_targets {
+        let mut snapshot_files = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&addon_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let lower = name.to_ascii_lowercase();
+                if lower.starts_with(prefix)
+                    && lower.contains("snapshot")
+                    && lower.ends_with(".jar")
+                {
+                    snapshot_files.push((entry.path(), name));
+                }
+            }
+        }
+
+        if snapshot_files.is_empty() {
+            continue;
+        }
+
+        if let Ok((ver, file)) =
+            resolve_modrinth_latest_version(http, slug, engine, mc_version).await
+        {
+            // Only replace when we actually resolved a non-snapshot stable release
+            if !file.filename.to_ascii_lowercase().contains("snapshot")
+                && ver.version_type.as_deref() == Some("release")
+            {
+                let cached = cache_dir.join(&file.filename);
+                let dest = addon_dir.join(&file.filename);
+                let download_ok = if cached.exists()
+                    && std::fs::metadata(&cached).is_ok_and(|m| m.len() > 0)
+                {
+                    true
+                } else {
+                    http.download_file(&file.url, &cached, None, |_, _| {})
+                        .await
+                        .is_ok()
+                };
+                if download_ok && tokio::fs::copy(&cached, &dest).await.is_ok() {
+                    for (old_path, old_name) in snapshot_files {
+                        if old_name != file.filename {
+                            let _ = tokio::fs::remove_file(&old_path).await;
+                        }
+                    }
+                    healed.push(file.filename);
+                }
+            }
+        }
+    }
+
+    Ok(healed)
+}
+
+/// Checks if LuckPerms is already present in the server's plugin/mod directory.
+pub fn has_luckperms_installed(server_dir: &Path, engine: ServerEngine) -> bool {
+    let addon_dir = server_dir.join(engine.addon_folder());
+    std::fs::read_dir(addon_dir)
+        .ok()
+        .map(|entries| {
+            entries.flatten().any(|e| {
+                let lower = e.file_name().to_string_lossy().to_ascii_lowercase();
+                lower.starts_with("luckperms") && lower.ends_with(".jar")
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// One-click curated performance/map/role plugin installer (Chunky, Distant Horizons, BlueMap, Squaremap, LuckPerms).
 pub async fn install_curated_addon(
     http: &HttpClient,
     target_dir: &Path,

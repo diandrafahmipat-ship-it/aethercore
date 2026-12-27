@@ -144,4 +144,140 @@ describe('Minimalist UI components', () => {
     expect(screen.getByText('512 KB/s')).toBeInTheDocument();
     expect(screen.getByText('2. Unduh Paket Cross-Play Paralel')).toBeInTheDocument();
   });
+
+  it('formats full diagnostic logs and error-only reports cleanly for Copy All Logs', async () => {
+    const { formatDiagnosticLogReport } = await import('../features/console/logExport');
+    const mockServer = {
+      instance: {
+        id: 'srv-1',
+        name: 'Aether Survival',
+        slug: 'aether-survival',
+        engine: 'paper' as const,
+        minecraftVersion: '26.3',
+        engineBuild: 'paper-26.3-278',
+        serverDir: '/tmp/srv',
+        jarFilename: 'server.jar',
+        activeWorld: 'world',
+        javaPath: null,
+        motd: 'Hello',
+        maxPlayers: 20,
+        difficulty: 'normal',
+        gamemode: 'survival',
+        whitelistEnabled: false,
+        crossplay: {
+          enabled: true,
+          installGeyser: true,
+          installFloodgate: true,
+          installViaversion: true,
+          installSkinsRestorer: true,
+          installChunky: true,
+          installDistantHorizons: false,
+          installAuthme: false,
+          bedrockPort: 19132,
+          floodgatePrefix: '.',
+          geyserRemoteMode: 'auto',
+          rustClientCompat: true,
+          onlineMode: false,
+          allowCrackedBedrock: true,
+          enforceSecureProfile: false,
+          networkCompressionThreshold: 256,
+        },
+        performance: {
+          minRamMb: 2048,
+          maxRamMb: 4096,
+          jvmPreset: 'low-latency-zgc' as const,
+          viewDistance: 12,
+          simulationDistance: 6,
+          asyncChunkThreads: null,
+          customJvmArgs: [],
+        },
+        network: {
+          mode: 'playit-tunnel' as const,
+          javaPort: 25565,
+          bedrockPort: 19132,
+          playitJavaAddress: null,
+          playitBedrockAddress: null,
+          playitBedrockPort: null,
+          customRelayHost: null,
+          customRelayJavaPort: null,
+          customRelayBedrockPort: null,
+          upnpEnabled: false,
+        },
+        reliability: {
+          watchdogEnabled: true,
+          watchdogMaxRestarts: 5,
+          scheduledRestartEnabled: false,
+          scheduledRestartTime: '04:00',
+          antiSleepEnabled: true,
+          thermalWarnCelsius: 85,
+          autoBackupEnabled: true,
+          autoBackupIntervalMins: 60,
+          backupRetentionCount: 10,
+          backupRetentionMaxGb: 10,
+          backupFormat: 'tar-zst' as const,
+          backupCloudSync: false,
+        },
+        createdAt: '2026-12-27T00:00:00Z',
+        updatedAt: '2026-12-27T00:00:00Z',
+      },
+      status: 'online' as const,
+      onlinePlayers: 1,
+      tps: 20.0,
+      mspt: 4.5,
+      pendingChangesCount: 0,
+      tunnelConnected: false,
+    };
+
+    const logs = [
+      {
+        id: 1,
+        serverId: 'srv-1',
+        timestamp: '2026-12-27T12:00:01Z',
+        level: 'INFO' as const,
+        raw: 'Done!',
+        clean: 'Done!',
+      },
+      {
+        id: 2,
+        serverId: 'srv-1',
+        timestamp: '2026-12-27T12:00:05Z',
+        level: 'ERROR' as const,
+        raw: 'Test error line',
+        clean: 'Test error line',
+      },
+    ];
+
+    const full = formatDiagnosticLogReport(mockServer, logs, false);
+    expect(full).toContain('AetherCore v1.0.6 Diagnostic Log Report');
+    expect(full).toContain('paper 26.3');
+    expect(full).toContain('[INFO] Done!');
+    expect(full).toContain('[ERROR] Test error line');
+
+    const onlyErr = formatDiagnosticLogReport(mockServer, logs, true);
+    expect(onlyErr).not.toContain('[INFO] Done!');
+    expect(onlyErr).toContain('[ERROR] Test error line');
+  });
+
+  it('persists soundEngine preferences and executes safely in headless DOM', async () => {
+    const { soundEngine } = await import('../services/soundEngine');
+    soundEngine.setEnabled(false);
+    expect(soundEngine.isEnabled()).toBe(false);
+    expect(window.localStorage.getItem('aethercore_sound_enabled_v1')).toBe('false');
+
+    soundEngine.setEnabled(true);
+    soundEngine.setVolume(0.4);
+    expect(soundEngine.isEnabled()).toBe(true);
+    expect(soundEngine.getVolume()).toBeCloseTo(0.4);
+
+    // Must never throw in jsdom without AudioContext
+    expect(() => {
+      soundEngine.playClick();
+      soundEngine.playTabSwitch();
+      soundEngine.playToggle(true);
+      soundEngine.playCopy();
+      soundEngine.playStart();
+      soundEngine.playSuccess();
+      soundEngine.playError();
+    }).not.toThrow();
+  });
 });

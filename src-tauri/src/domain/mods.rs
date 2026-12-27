@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub enum AddonSource {
     Modrinth,
     Hangar,
+    Spiget,
     GeyserApi,
     LocalUpload,
 }
@@ -41,6 +42,22 @@ pub struct RemoteAddon {
     pub download_url: Option<String>,
     pub filename: Option<String>,
     pub dependencies: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAddonVersion {
+    pub version_id: String,
+    pub version_number: String,
+    pub name: String,
+    pub release_type: String,
+    pub game_versions: Vec<String>,
+    pub loaders: Vec<String>,
+    pub filename: String,
+    pub download_url: String,
+    pub size_bytes: u64,
+    pub date_published: String,
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
