@@ -30,7 +30,10 @@ pub fn run() {
             let sink = Arc::new(TauriEventSink::new(app.handle().clone()));
             let service = AppService::initialize(app_data_dir, sink)
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
-            service.start_background_tasks();
+            let service_bg = Arc::clone(&service);
+            tauri::async_runtime::spawn(async move {
+                service_bg.start_background_tasks();
+            });
             app.manage(service);
 
             if let Err(e) = setup_system_tray(app.handle()) {

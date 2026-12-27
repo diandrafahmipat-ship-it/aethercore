@@ -102,7 +102,7 @@ GenericName=Minecraft Universal Server Studio
 Comment=24/7 Cross-Play Minecraft Server Studio (Java, Bedrock, Rust)
 Keywords=aethercore;minecraft;server;paper;purpur;folia;geyser;floodgate;bedrock;java;playit;host;gaming;
 Categories=Game;Utility;Network;
-Exec=${TARGET_BIN}
+Exec=env WEBKIT_DISABLE_DMABUF_RENDERER=1 ${TARGET_BIN}
 Icon=aethercore
 Terminal=false
 StartupNotify=true
