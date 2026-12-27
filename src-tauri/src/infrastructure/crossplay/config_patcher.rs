@@ -1,0 +1,428 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde_yaml::{Mapping, Value};
+
+use crate::domain::error::{DomainError, DomainResult};
+use crate::domain::server::{CrossPlayConfig, PerformanceConfig, ServerEngine, ServerInstance};
+
+/// Writes `eula.txt` into the server directory.
+pub fn write_eula(server_dir: &Path, accepted: bool) -> DomainResult<()> {
+    let content = format!(
+        "# Managed by AetherCore\n# By changing the setting below to TRUE you are indicating your agreement to Mojang's EULA.\neula={}\n",
+        if accepted { "true" } else { "false" }
+    );
+    std::fs::write(server_dir.join("eula.txt"), content)?;
+    Ok(())
+}
+
+/// Parses a Java `.properties` file into an ordered map, preserving key/value pairs cleanly.
+pub fn parse_properties(content: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            map.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    map
+}
+
+/// Updates `server.properties` in place while preserving existing comments and unknown keys.
+pub fn patch_properties_content(existing: &str, updates: &BTreeMap<String, String>) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let mut out_lines = Vec::new();
+
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with('!') {
+            if let Some((k, _)) = trimmed.split_once('=') {
+                let key = k.trim();
+                if let Some(new_val) = updates.get(key) {
+                    out_lines.push(format!("{key}={new_val}"));
+                    seen.insert(key.to_string());
+                    continue;
+                }
+            }
+        }
+        out_lines.push(line.to_string());
+    }
+
+    for (k, v) in updates {
+        if !seen.contains(k) {
+            out_lines.push(format!("{k}={v}"));
+        }
+    }
+
+    let mut result = out_lines.join("\n");
+    if !result.ends_with('\n') {
+        result.push('\n');
+    }
+    result
+}
+
+/// Synchronizes `server.properties` from a `ServerInstance` configuration.
+pub fn sync_server_properties(server: &ServerInstance) -> DomainResult<()> {
+    let props_path = Path::new(&server.server_dir).join("server.properties");
+    let existing = if props_path.exists() {
+        std::fs::read_to_string(&props_path)?
+    } else {
+        "# Minecraft server properties — Managed by AetherCore\n".to_string()
+    };
+
+    let mut updates = BTreeMap::new();
+    updates.insert("server-port".into(), server.network.java_port.to_string());
+    updates.insert("query.port".into(), server.network.java_port.to_string());
+    updates.insert("level-name".into(), server.active_world.clone());
+    updates.insert("motd".into(), server.motd.clone());
+    updates.insert("max-players".into(), server.max_players.to_string());
+    updates.insert("difficulty".into(), server.difficulty.clone());
+    updates.insert("gamemode".into(), server.gamemode.clone());
+    updates.insert(
+        "white-list".into(),
+        server.whitelist_enabled.to_string(),
+    );
+    updates.insert(
+        "view-distance".into(),
+        server.performance.view_distance.clamp(4, 32).to_string(),
+    );
+    updates.insert(
+        "simulation-distance".into(),
+        server
+            .performance
+            .simulation_distance
+            .clamp(3, 32)
+            .min(server.performance.view_distance.clamp(4, 32))
+            .to_string(),
+    );
+    updates.insert(
+        "online-mode".into(),
+        server.crossplay.online_mode.to_string(),
+    );
+    updates.insert(
+        "enforce-secure-profile".into(),
+        server.crossplay.enforce_secure_profile.to_string(),
+    );
+    updates.insert(
+        "network-compression-threshold".into(),
+        server.crossplay.network_compression_threshold.to_string(),
+    );
+    updates.insert("enable-status".into(), "true".into());
+    updates.insert("sync-chunk-writes".into(), "false".into());
+
+    let patched = patch_properties_content(&existing, &updates);
+    std::fs::write(&props_path, patched)?;
+    Ok(())
+}
+
+/// Returns the platform-appropriate Geyser config.yml path inside `server_dir`.
+pub fn geyser_config_path(server_dir: &Path, engine: ServerEngine) -> PathBuf {
+    if engine.supports_mods() {
+        server_dir
+            .join("config")
+            .join("Geyser-Fabric")
+            .join("config.yml")
+    } else {
+        server_dir
+            .join("plugins")
+            .join("Geyser-Spigot")
+            .join("config.yml")
+    }
+}
+
+/// Returns the platform-appropriate Floodgate config.yml path inside `server_dir`.
+pub fn floodgate_config_path(server_dir: &Path, engine: ServerEngine) -> PathBuf {
+    if engine.supports_mods() {
+        server_dir
+            .join("config")
+            .join("floodgate")
+            .join("config.yml")
+    } else {
+        server_dir
+            .join("plugins")
+            .join("floodgate")
+            .join("config.yml")
+    }
+}
+
+fn ensure_yaml_mapping(val: &mut Value) -> &mut Mapping {
+    if !val.is_mapping() {
+        *val = Value::Mapping(Mapping::new());
+    }
+    match val {
+        Value::Mapping(m) => m,
+        _ => unreachable!(),
+    }
+}
+
+fn get_or_insert_mapping<'a>(map: &'a mut Mapping, key: &str) -> &'a mut Mapping {
+    let k = Value::String(key.to_string());
+    if !map.contains_key(&k) || !map.get(&k).is_some_and(Value::is_mapping) {
+        map.insert(k.clone(), Value::Mapping(Mapping::new()));
+    }
+    match map.get_mut(&k) {
+        Some(Value::Mapping(m)) => m,
+        _ => unreachable!(),
+    }
+}
+
+/// Patches GeyserMC YAML content with synchronized Bedrock port, remote address/port topology,
+/// and Floodgate authentication so Bedrock clients never fail handshake.
+pub fn patch_geyser_yaml(
+    existing_yaml: &str,
+    crossplay: &CrossPlayConfig,
+    java_port: u16,
+    is_plugin_platform: bool,
+) -> DomainResult<String> {
+    let mut root: Value = if existing_yaml.trim().is_empty() {
+        Value::Mapping(Mapping::new())
+    } else {
+        serde_yaml::from_str(existing_yaml)
+            .map_err(|e| DomainError::Config(format!("Invalid Geyser config.yml: {e}")))?
+    };
+
+    let root_map = ensure_yaml_mapping(&mut root);
+
+    // bedrock section
+    {
+        let bedrock = get_or_insert_mapping(root_map, "bedrock");
+        bedrock.insert(Value::String("address".into()), Value::String("0.0.0.0".into()));
+        bedrock.insert(
+            Value::String("port".into()),
+            Value::Number(serde_yaml::Number::from(crossplay.bedrock_port)),
+        );
+        bedrock.insert(Value::String("clone-remote-port".into()), Value::Bool(false));
+        bedrock.insert(
+            Value::String("motd1".into()),
+            Value::String("AetherCore Universal Server".into()),
+        );
+        bedrock.insert(
+            Value::String("motd2".into()),
+            Value::String("Cross-Play Java + Bedrock + Custom Clients".into()),
+        );
+    }
+
+    // remote section
+    {
+        let remote = get_or_insert_mapping(root_map, "remote");
+        let use_auto = is_plugin_platform && crossplay.geyser_remote_mode == "auto";
+
+        remote.insert(
+            Value::String("address".into()),
+            Value::String(if use_auto { "auto" } else { "127.0.0.1" }.into()),
+        );
+
+        if use_auto {
+            remote.insert(
+                Value::String("port".into()),
+                Value::String("auto".into()),
+            );
+        } else {
+            remote.insert(
+                Value::String("port".into()),
+                Value::Number(serde_yaml::Number::from(java_port)),
+            );
+        }
+
+        let auth_type = if crossplay.install_floodgate {
+            "floodgate"
+        } else if crossplay.online_mode {
+            "online"
+        } else {
+            "offline"
+        };
+        remote.insert(
+            Value::String("auth-type".into()),
+            Value::String(auth_type.into()),
+        );
+    }
+
+    root_map.insert(
+        Value::String("floodgate-key-file".into()),
+        Value::String("key.pem".into()),
+    );
+    root_map.insert(
+        Value::String("allow-third-party-capes".into()),
+        Value::Bool(true),
+    );
+    root_map.insert(
+        Value::String("config-version".into()),
+        Value::Number(serde_yaml::Number::from(4)),
+    );
+
+    serde_yaml::to_string(&root)
+        .map_err(|e| DomainError::Config(format!("Serialize Geyser config.yml failed: {e}")))
+}
+
+/// Patches Floodgate `config.yml` with the user-configured Bedrock username prefix.
+pub fn patch_floodgate_yaml(
+    existing_yaml: &str,
+    crossplay: &CrossPlayConfig,
+) -> DomainResult<String> {
+    let mut root: Value = if existing_yaml.trim().is_empty() {
+        Value::Mapping(Mapping::new())
+    } else {
+        serde_yaml::from_str(existing_yaml)
+            .map_err(|e| DomainError::Config(format!("Invalid Floodgate config.yml: {e}")))?
+    };
+
+    let root_map = ensure_yaml_mapping(&mut root);
+    root_map.insert(
+        Value::String("key-file-name".into()),
+        Value::String("key.pem".into()),
+    );
+    root_map.insert(
+        Value::String("username-prefix".into()),
+        Value::String(crossplay.floodgate_prefix.clone()),
+    );
+    root_map.insert(
+        Value::String("replace-spaces".into()),
+        Value::Bool(true),
+    );
+    root_map.insert(
+        Value::String("default-locale".into()),
+        Value::String("en_US".into()),
+    );
+    root_map.insert(
+        Value::String("config-version".into()),
+        Value::Number(serde_yaml::Number::from(2)),
+    );
+
+    serde_yaml::to_string(&root)
+        .map_err(|e| DomainError::Config(format!("Serialize Floodgate config.yml failed: {e}")))
+}
+
+/// Tunes `config/paper-global.yml` chunk-system thread counts based on CPU cores for
+/// lag-free distant-coordinate rendering (Player A & Player B far apart).
+pub fn patch_paper_global_yaml(
+    existing_yaml: &str,
+    perf: &PerformanceConfig,
+    cpu_cores: usize,
+) -> DomainResult<String> {
+    let mut root: Value = if existing_yaml.trim().is_empty() {
+        Value::Mapping(Mapping::new())
+    } else {
+        serde_yaml::from_str(existing_yaml)
+            .map_err(|e| DomainError::Config(format!("Invalid paper-global.yml: {e}")))?
+    };
+
+    let root_map = ensure_yaml_mapping(&mut root);
+    let chunk_sys = get_or_insert_mapping(root_map, "chunk-system");
+    let worker_threads = perf
+        .async_chunk_threads
+        .map(usize::from)
+        .unwrap_or_else(|| (cpu_cores / 2).clamp(2, 8));
+    let io_threads = (worker_threads / 2).clamp(1, 4);
+
+    chunk_sys.insert(
+        Value::String("io-threads".into()),
+        Value::Number(serde_yaml::Number::from(io_threads)),
+    );
+    chunk_sys.insert(
+        Value::String("worker-threads".into()),
+        Value::Number(serde_yaml::Number::from(worker_threads)),
+    );
+
+    serde_yaml::to_string(&root)
+        .map_err(|e| DomainError::Config(format!("Serialize paper-global.yml failed: {e}")))
+}
+
+/// Tunes `config/paper-world-defaults.yml` chunk loading & anti-lag defaults.
+pub fn patch_paper_world_defaults_yaml(existing_yaml: &str) -> DomainResult<String> {
+    let mut root: Value = if existing_yaml.trim().is_empty() {
+        Value::Mapping(Mapping::new())
+    } else {
+        serde_yaml::from_str(existing_yaml)
+            .map_err(|e| DomainError::Config(format!("Invalid paper-world-defaults.yml: {e}")))?
+    };
+
+    let root_map = ensure_yaml_mapping(&mut root);
+    let chunks = get_or_insert_mapping(root_map, "chunks");
+    chunks.insert(
+        Value::String("prevent-moving-into-unloaded-chunks".into()),
+        Value::Bool(true),
+    );
+    chunks.insert(
+        Value::String("delay-chunk-unloads-by".into()),
+        Value::String("10s".into()),
+    );
+    chunks.insert(
+        Value::String("max-auto-save-chunks-per-tick".into()),
+        Value::Number(serde_yaml::Number::from(8)),
+    );
+
+    serde_yaml::to_string(&root).map_err(|e| {
+        DomainError::Config(format!("Serialize paper-world-defaults.yml failed: {e}"))
+    })
+}
+
+/// Writes/synchronizes all managed config files (`server.properties`, Geyser, Floodgate, Paper).
+pub fn sync_all_server_configs(server: &ServerInstance, cpu_cores: usize) -> DomainResult<()> {
+    let dir = Path::new(&server.server_dir);
+    sync_server_properties(server)?;
+
+    if server.crossplay.enabled && server.crossplay.install_geyser {
+        let geyser_path = geyser_config_path(dir, server.engine);
+        if let Some(p) = geyser_path.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        let existing = if geyser_path.exists() {
+            std::fs::read_to_string(&geyser_path)?
+        } else {
+            String::new()
+        };
+        let patched = patch_geyser_yaml(
+            &existing,
+            &server.crossplay,
+            server.network.java_port,
+            server.engine.supports_plugins(),
+        )?;
+        std::fs::write(&geyser_path, patched)?;
+    }
+
+    if server.crossplay.enabled && server.crossplay.install_floodgate {
+        let fg_path = floodgate_config_path(dir, server.engine);
+        if let Some(p) = fg_path.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        let existing = if fg_path.exists() {
+            std::fs::read_to_string(&fg_path)?
+        } else {
+            String::new()
+        };
+        let patched = patch_floodgate_yaml(&existing, &server.crossplay)?;
+        std::fs::write(&fg_path, patched)?;
+    }
+
+    if matches!(
+        server.engine,
+        ServerEngine::Paper | ServerEngine::Purpur | ServerEngine::Folia
+    ) {
+        let cfg_dir = dir.join("config");
+        std::fs::create_dir_all(&cfg_dir)?;
+
+        let global_path = cfg_dir.join("paper-global.yml");
+        let existing_global = if global_path.exists() {
+            std::fs::read_to_string(&global_path)?
+        } else {
+            String::new()
+        };
+        let patched_global =
+            patch_paper_global_yaml(&existing_global, &server.performance, cpu_cores)?;
+        std::fs::write(&global_path, patched_global)?;
+
+        let world_path = cfg_dir.join("paper-world-defaults.yml");
+        let existing_world = if world_path.exists() {
+            std::fs::read_to_string(&world_path)?
+        } else {
+            String::new()
+        };
+        let patched_world = patch_paper_world_defaults_yaml(&existing_world)?;
+        std::fs::write(&world_path, patched_world)?;
+    }
+
+    Ok(())
+}

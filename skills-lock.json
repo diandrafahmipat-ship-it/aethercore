@@ -1,0 +1,37 @@
+{
+  "skills": {
+    "code-quality-principles": {
+      "commit": "cdae31a6af2724287138c62b110970c4ea043498",
+      "computedHash": "57a9ea24dc6dfcd921324fc4a6b5d97a72ede2bd064c512b5ebf341b1aeb146c",
+      "installMode": "copy",
+      "skillPath": "plugins/conserve/skills/code-quality-principles/SKILL.md",
+      "source": "athola/night-market-flow",
+      "sourceType": "github"
+    },
+    "frontend-design": {
+      "commit": "719bc4d770751e89b8937629f83a2f87bcdef070",
+      "computedHash": "83485963700bcf11d5bf78118facb301676b69d918fee2e45a95e7f1a2840f6c",
+      "installMode": "copy",
+      "skillPath": "skills/frontend-design/SKILL.md",
+      "source": "anthropics/skills",
+      "sourceType": "github"
+    },
+    "tauri": {
+      "commit": "85e3a3919d9e0ec7f7302a5143ec4b3e66f5f6ad",
+      "computedHash": "60808595a7f050369f5169a8bed41c84ed7f5beff7b191e74541a7776a8f92f4",
+      "installMode": "copy",
+      "skillPath": "skills/tauri/SKILL.md",
+      "source": "oakoss/agent-skills",
+      "sourceType": "github"
+    },
+    "webapp-testing": {
+      "commit": "719bc4d770751e89b8937629f83a2f87bcdef070",
+      "computedHash": "48cd9a742a59250edec6db89cf081ef5465f365e2133f6d6c5e29c380b754b7d",
+      "installMode": "copy",
+      "skillPath": "skills/webapp-testing/SKILL.md",
+      "source": "anthropics/skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

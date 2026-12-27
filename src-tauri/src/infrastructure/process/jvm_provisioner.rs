@@ -1,0 +1,343 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::Deserialize;
+
+use crate::domain::error::{DomainError, DomainResult};
+use crate::domain::security::sanitize_relative_path;
+use crate::domain::telemetry::JavaRuntimeInfo;
+use crate::infrastructure::providers::http::HttpClient;
+
+#[derive(Deserialize)]
+struct AdoptiumAsset {
+    binary: AdoptiumBinary,
+    release_name: String,
+}
+
+#[derive(Deserialize)]
+struct AdoptiumBinary {
+    package: AdoptiumPackage,
+}
+
+#[derive(Deserialize)]
+struct AdoptiumPackage {
+    link: String,
+    name: String,
+    checksum: String,
+}
+
+fn java_executable_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "java.exe"
+    } else {
+        "java"
+    }
+}
+
+/// Detects both AetherCore-managed Temurin JDKs and host-installed Java runtimes.
+pub fn detect_java_runtimes(runtimes_dir: &Path) -> Vec<JavaRuntimeInfo> {
+    let mut found = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
+
+    // 1. Scan AetherCore managed JDKs first
+    if runtimes_dir.exists() {
+        if let Ok(entries) = std::fs::read_dir(runtimes_dir) {
+            for entry in entries.flatten() {
+                if let Some(java_bin) = find_java_bin_under(&entry.path()) {
+                    if let Some(info) = probe_java_binary(&java_bin, true) {
+                        if seen_paths.insert(info.path.clone()) {
+                            found.push(info);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Probe JAVA_HOME and PATH `java`
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(java_home) = std::env::var("JAVA_HOME") {
+        candidates.push(
+            PathBuf::from(java_home)
+                .join("bin")
+                .join(java_executable_name()),
+        );
+    }
+    candidates.push(PathBuf::from(java_executable_name()));
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/usr/lib/jvm") {
+            for entry in entries.flatten() {
+                candidates.push(entry.path().join("bin").join("java"));
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/Library/Java/JavaVirtualMachines") {
+            for entry in entries.flatten() {
+                candidates.push(entry.path().join("Contents/Home/bin/java"));
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        for base in [
+            r"C:\Program Files\Eclipse Adoptium",
+            r"C:\Program Files\Java",
+            r"C:\Program Files\Microsoft",
+        ] {
+            if let Ok(entries) = std::fs::read_dir(base) {
+                for entry in entries.flatten() {
+                    candidates.push(entry.path().join("bin").join("java.exe"));
+                }
+            }
+        }
+    }
+
+    for candidate in candidates {
+        if let Some(info) = probe_java_binary(&candidate, false) {
+            if seen_paths.insert(info.path.clone()) {
+                found.push(info);
+            }
+        }
+    }
+
+    found.sort_by(|a, b| {
+        b.managed_by_aethercore
+            .cmp(&a.managed_by_aethercore)
+            .then_with(|| b.major_version.cmp(&a.major_version))
+    });
+    found
+}
+
+fn find_java_bin_under(dir: &Path) -> Option<PathBuf> {
+    let direct = dir.join("bin").join(java_executable_name());
+    if direct.exists() {
+        return Some(direct);
+    }
+    let mac_home = dir
+        .join("Contents")
+        .join("Home")
+        .join("bin")
+        .join(java_executable_name());
+    if mac_home.exists() {
+        return Some(mac_home);
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let b = p.join("bin").join(java_executable_name());
+                if b.exists() {
+                    return Some(b);
+                }
+                let mb = p
+                    .join("Contents")
+                    .join("Home")
+                    .join("bin")
+                    .join(java_executable_name());
+                if mb.exists() {
+                    return Some(mb);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn probe_java_binary(bin: &Path, managed: bool) -> Option<JavaRuntimeInfo> {
+    let output = Command::new(bin).arg("-version").output().ok()?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let version_raw = combined
+        .lines()
+        .find(|l| l.contains("version"))
+        .unwrap_or_else(|| combined.lines().next().unwrap_or("unknown"))
+        .trim()
+        .to_string();
+
+    let major = parse_java_major(&combined)?;
+    let resolved_path = if bin.exists() {
+        std::fs::canonicalize(bin)
+            .unwrap_or_else(|_| bin.to_path_buf())
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        bin.to_string_lossy().into_owned()
+    };
+
+    Some(JavaRuntimeInfo {
+        path: resolved_path,
+        version_raw,
+        major_version: major,
+        managed_by_aethercore: managed,
+    })
+}
+
+pub fn parse_java_major(output: &str) -> Option<u32> {
+    let quote_start = output.find('"')?;
+    let rest = &output[quote_start + 1..];
+    let quote_end = rest.find('"')?;
+    let ver = &rest[..quote_end];
+    let mut parts = ver.split('.');
+    let first = parts.next()?.parse::<u32>().ok()?;
+    if first == 1 {
+        parts.next()?.parse::<u32>().ok()
+    } else {
+        Some(first)
+    }
+}
+
+fn adoptium_os() -> DomainResult<&'static str> {
+    if cfg!(target_os = "linux") {
+        Ok("linux")
+    } else if cfg!(target_os = "windows") {
+        Ok("windows")
+    } else if cfg!(target_os = "macos") {
+        Ok("mac")
+    } else {
+        Err(DomainError::Process("Unsupported operating system for Adoptium JDK".into()))
+    }
+}
+
+fn adoptium_arch() -> DomainResult<&'static str> {
+    if cfg!(target_arch = "x86_64") {
+        Ok("x64")
+    } else if cfg!(target_arch = "aarch64") {
+        Ok("aarch64")
+    } else {
+        Err(DomainError::Process("Unsupported CPU architecture for Adoptium JDK".into()))
+    }
+}
+
+/// Downloads and unpacks Eclipse Temurin JDK (21 or 22) via Adoptium API into `runtimes_dir`.
+pub async fn provision_temurin_jdk<F>(
+    http: &HttpClient,
+    runtimes_dir: &Path,
+    major_version: u32,
+    on_progress: F,
+) -> DomainResult<JavaRuntimeInfo>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    if major_version != 21 && major_version != 22 && major_version != 17 {
+        return Err(DomainError::Validation(format!(
+            "Supported managed Temurin JDK versions are 17, 21, and 22 (got {major_version})"
+        )));
+    }
+
+    let os = adoptium_os()?;
+    let arch = adoptium_arch()?;
+    let api_url = format!(
+        "https://api.adoptium.net/v3/assets/latest/{major_version}/hotspot?architecture={arch}&image_type=jdk&os={os}&vendor=eclipse"
+    );
+
+    let assets: Vec<AdoptiumAsset> = http.get_json(&api_url).await?;
+    let asset = assets.into_iter().next().ok_or_else(|| {
+        DomainError::NotFound(format!(
+            "No Eclipse Temurin JDK {major_version} binary found for {os}/{arch}"
+        ))
+    })?;
+
+    tokio::fs::create_dir_all(runtimes_dir).await?;
+    let archive_path = runtimes_dir.join(&asset.binary.package.name);
+    http.download_file(
+        &asset.binary.package.link,
+        &archive_path,
+        Some(&asset.binary.package.checksum),
+        on_progress,
+    )
+    .await?;
+
+    let target_dir = runtimes_dir.join(format!("temurin-{major_version}-{}", asset.release_name));
+    let archive_clone = archive_path.clone();
+    let target_clone = target_dir.clone();
+
+    tokio::task::spawn_blocking(move || extract_jdk_archive(&archive_clone, &target_clone))
+        .await
+        .map_err(|e| DomainError::Internal(format!("JDK extraction join error: {e}")))??;
+
+    let _ = tokio::fs::remove_file(&archive_path).await;
+
+    let java_bin = find_java_bin_under(&target_dir).ok_or_else(|| {
+        DomainError::Process(format!(
+            "Extracted Temurin JDK {major_version} missing java binary under {}",
+            target_dir.display()
+        ))
+    })?;
+
+    probe_java_binary(&java_bin, true).ok_or_else(|| {
+        DomainError::Process(format!(
+            "Provisioned Java binary failed version probe: {}",
+            java_bin.display()
+        ))
+    })
+}
+
+fn extract_jdk_archive(archive_path: &Path, dest_dir: &Path) -> DomainResult<()> {
+    if dest_dir.exists() {
+        std::fs::remove_dir_all(dest_dir)?;
+    }
+    std::fs::create_dir_all(dest_dir)?;
+
+    let name_lower = archive_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if name_lower.ends_with(".zip") {
+        let file = std::fs::File::open(archive_path)?;
+        let mut zip = zip::ZipArchive::new(file)
+            .map_err(|e| DomainError::Archive(format!("Invalid JDK zip archive: {e}")))?;
+        for i in 0..zip.len() {
+            let mut entry = zip
+                .by_index(i)
+                .map_err(|e| DomainError::Archive(format!("Zip entry read failed: {e}")))?;
+            let safe_rel = sanitize_relative_path(entry.name())?;
+            let out_path = dest_dir.join(safe_rel);
+            if entry.is_dir() {
+                std::fs::create_dir_all(&out_path)?;
+            } else {
+                if let Some(parent) = out_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let mut out_file = std::fs::File::create(&out_path)?;
+                std::io::copy(&mut entry, &mut out_file)?;
+            }
+        }
+    } else if name_lower.ends_with(".tar.gz") || name_lower.ends_with(".tgz") {
+        let file = std::fs::File::open(archive_path)?;
+        let dec = flate2::read::GzDecoder::new(file);
+        let mut archive = tar::Archive::new(dec);
+        let entries = archive
+            .entries()
+            .map_err(|e| DomainError::Archive(format!("Invalid JDK tar.gz: {e}")))?;
+        for entry_res in entries {
+            let mut entry =
+                entry_res.map_err(|e| DomainError::Archive(format!("Tar entry error: {e}")))?;
+            let raw_path = entry
+                .path()
+                .map_err(|e| DomainError::Archive(format!("Tar path error: {e}")))?;
+            let safe_rel = sanitize_relative_path(&raw_path.to_string_lossy())?;
+            let out_path = dest_dir.join(safe_rel);
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            entry
+                .unpack(&out_path)
+                .map_err(|e| DomainError::Archive(format!("Failed unpacking JDK entry: {e}")))?;
+        }
+    } else {
+        return Err(DomainError::Archive(format!(
+            "Unsupported JDK archive format: {name_lower}"
+        )));
+    }
+    Ok(())
+}

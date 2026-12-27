@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name={{name}}
+GenericName=Minecraft Universal Server Studio
+Comment={{#if comment}}{{comment}}{{else}}24/7 Cross-Play Minecraft Server Studio (Java, Bedrock, Rust){{/if}}
+Keywords=aethercore;minecraft;server;paper;purpur;folia;geyser;floodgate;bedrock;java;playit;host;gaming;
+Categories={{categories}}
+Exec={{exec}}{{exec_arg}}
+Icon={{icon}}
+Terminal=false
+StartupNotify=true
+StartupWMClass=aethercore
+{{#if mime_type}}MimeType={{mime_type}}
+{{/if}}

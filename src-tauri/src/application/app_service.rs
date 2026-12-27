@@ -1,0 +1,2010 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+use chrono::{Local, Utc};
+use tokio::sync::{Mutex, RwLock};
+use uuid::Uuid;
+
+use crate::application::backup_service::{
+    backups_dir_for, perform_backup, restore_archive_into_server, upload_backup_record_to_gdrive,
+};
+use crate::application::events::{
+    DownloadProgressEvent, EventSink, PendingChangesEvent, ServerStatusEvent, ThermalAlertEvent,
+};
+use crate::application::staging_service::{
+    addon_dir_for, apply_all_staged_operations, queue_or_apply_file_install,
+    queue_or_apply_remove, queue_or_apply_toggle,
+};
+use crate::application::world_service;
+use crate::domain::backup::{BackupRecord, BackupTrigger, CloudBackupItem, GoogleDriveConfig};
+use crate::domain::error::{DomainError, DomainResult};
+use crate::domain::mods::{AddonSource, InstalledAddon, RemoteAddon, StagedOperation};
+use crate::domain::ports::{BackupRepository, SecretStore, ServerRepository, StagingRepository};
+use crate::domain::security::{
+    ensure_contained_path, sanitize_console_command, sanitize_filename, sanitize_slug, validate_port,
+};
+use crate::domain::server::{
+    CreateServerRequest, NetworkMode, ServerEngine, ServerInstance, ServerStatus, ServerSummary,
+};
+use crate::domain::telemetry::{
+    ConsoleLogLine, HostTelemetry, JavaRuntimeInfo, LogLevel, ServerMetrics, TunnelStatus,
+};
+use crate::domain::worlds::{CreateWorldRequest, DimensionKind, WorldInfo};
+use crate::infrastructure::backup::gdrive::{
+    begin_pkce_oauth_flow, clear_gdrive_tokens, complete_pkce_oauth_flow, download_remote_backup,
+    ensure_drive_folder, get_valid_access_token, list_remote_backups,
+};
+use crate::infrastructure::backup::secret_store::HybridSecretStore;
+use crate::infrastructure::crossplay::config_patcher::{sync_all_server_configs, write_eula};
+use crate::infrastructure::crossplay::installer::{install_crossplay_suite, install_curated_addon};
+use crate::infrastructure::networking::playit::{
+    ensure_playit_binary, start_playit_agent, PlayitHandle,
+};
+use crate::infrastructure::networking::port_check::{check_ports_and_latency, PortCheckReport};
+use crate::infrastructure::networking::upnp::{map_upnp_ports, unmap_upnp_ports};
+use crate::infrastructure::process::anti_sleep::AntiSleepController;
+use crate::infrastructure::process::jvm_flags::build_jvm_flags;
+use crate::infrastructure::process::jvm_provisioner::{
+    detect_java_runtimes, probe_java_binary, provision_temurin_jdk,
+};
+use crate::infrastructure::process::runner::{
+    spawn_jvm_server, ConsoleLogStore, RunnerObserver, RunningServerHandle,
+};
+use crate::infrastructure::providers::engines::{
+    download_engine_artifact, fetch_engine_versions, resolve_engine_artifact,
+};
+use crate::infrastructure::providers::hangar::{resolve_hangar_latest, search_hangar};
+use crate::infrastructure::providers::http::HttpClient;
+use crate::infrastructure::providers::modrinth::{
+    resolve_modrinth_latest_version, search_modrinth,
+};
+use crate::infrastructure::storage::sqlite_repo::SqliteRepository;
+use crate::infrastructure::telemetry::hardware::HardwareMonitor;
+
+const CORE_CROSSPLAY_PREFIXES: &[&str] = &[
+    "geyser",
+    "floodgate",
+    "viaversion",
+    "viabackwards",
+    "viarewind",
+    "skinsrestorer",
+    "chunky",
+];
+
+/// Central application orchestrator uniting all repositories, process runners, tunnels, backups, and telemetry.
+pub struct AppService {
+    pub app_data_dir: PathBuf,
+    pub repo: Arc<SqliteRepository>,
+    pub secrets: Arc<HybridSecretStore>,
+    pub http: HttpClient,
+    pub hardware: Arc<HardwareMonitor>,
+    pub anti_sleep: Arc<AntiSleepController>,
+    pub logs: Arc<ConsoleLogStore>,
+    pub events: Arc<dyn EventSink>,
+
+    running: RwLock<HashMap<String, Arc<RunningServerHandle>>>,
+    tunnels: RwLock<HashMap<String, Arc<PlayitHandle>>>,
+    tunnel_snapshots: RwLock<HashMap<String, TunnelStatus>>,
+    watchdog_restarts: Mutex<HashMap<String, u32>>,
+    last_backup_at: Mutex<HashMap<String, Instant>>,
+    last_scheduled_restart_day: Mutex<HashMap<String, String>>,
+    last_thermal_alert: Mutex<Option<Instant>>,
+}
+
+struct ServiceRunnerObserver {
+    service: Weak<AppService>,
+}
+
+impl RunnerObserver for ServiceRunnerObserver {
+    fn on_log(&self, line: ConsoleLogLine) {
+        if let Some(svc) = self.service.upgrade() {
+            svc.events.emit_console_log(line);
+        }
+    }
+
+    fn on_status_change(&self, server_id: &str, status: ServerStatus) {
+        if let Some(svc) = self.service.upgrade() {
+            svc.events.emit_server_status(ServerStatusEvent {
+                server_id: server_id.to_string(),
+                status,
+            });
+        }
+    }
+
+    fn on_process_exit(
+        &self,
+        server_id: &str,
+        exit_code: Option<i32>,
+        manual_stop: bool,
+        fatal_reason: Option<String>,
+    ) {
+        let Some(svc) = self.service.upgrade() else {
+            return;
+        };
+        let sid = server_id.to_string();
+        tokio::spawn(async move {
+            svc.handle_server_exit(&sid, exit_code, manual_stop, fatal_reason)
+                .await;
+        });
+    }
+}
+
+impl AppService {
+    pub fn initialize(
+        app_data_dir: PathBuf,
+        events: Arc<dyn EventSink>,
+    ) -> DomainResult<Arc<Self>> {
+        std::fs::create_dir_all(&app_data_dir)?;
+        let db_path = app_data_dir.join("aethercore.db");
+        let repo = Arc::new(SqliteRepository::open(&db_path)?);
+        let secrets = Arc::new(HybridSecretStore::new(&app_data_dir));
+        let http = HttpClient::new()?;
+        let hardware = Arc::new(HardwareMonitor::new());
+        let anti_sleep = Arc::new(AntiSleepController::new());
+        let logs = Arc::new(ConsoleLogStore::new());
+
+        let svc = Arc::new(Self {
+            app_data_dir,
+            repo,
+            secrets,
+            http,
+            hardware,
+            anti_sleep,
+            logs,
+            events,
+            running: RwLock::new(HashMap::new()),
+            tunnels: RwLock::new(HashMap::new()),
+            tunnel_snapshots: RwLock::new(HashMap::new()),
+            watchdog_restarts: Mutex::new(HashMap::new()),
+            last_backup_at: Mutex::new(HashMap::new()),
+            last_scheduled_restart_day: Mutex::new(HashMap::new()),
+            last_thermal_alert: Mutex::new(None),
+        });
+
+        Ok(svc)
+    }
+
+    pub fn runtimes_dir(&self) -> PathBuf {
+        self.app_data_dir.join("runtimes")
+    }
+
+    pub fn servers_root_dir(&self) -> PathBuf {
+        self.app_data_dir.join("servers")
+    }
+
+    pub fn bin_dir(&self) -> PathBuf {
+        self.app_data_dir.join("bin")
+    }
+
+    /// Launches background telemetry, auto-backup, TPS poller, and scheduled maintenance restart loops.
+    pub fn start_background_tasks(self: &Arc<Self>) {
+        // 1. Telemetry loop (every 2 seconds)
+        {
+            let svc = Arc::downgrade(self);
+            tokio::spawn(async move {
+                let mut tick_count: u64 = 0;
+                loop {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let Some(svc) = svc.upgrade() else {
+                        break;
+                    };
+                    tick_count = tick_count.wrapping_add(1);
+
+                    let host = svc.hardware.sample(
+                        &svc.app_data_dir,
+                        85.0,
+                        svc.anti_sleep.is_active(),
+                    );
+                    if host.thermal_warning {
+                        if let Some(temp) = host.cpu_temp_celsius {
+                            let mut last = svc.last_thermal_alert.lock().await;
+                            let should_emit = last
+                                .map(|t| t.elapsed() >= Duration::from_secs(60))
+                                .unwrap_or(true);
+                            if should_emit {
+                                *last = Some(Instant::now());
+                                svc.events.emit_thermal_alert(ThermalAlertEvent {
+                                    temp_celsius: temp,
+                                    threshold_celsius: 85.0,
+                                    message: format!(
+                                        "CPU temperature reached {temp:.1}°C — verify laptop cooling for 24/7 hosting."
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    svc.events.emit_host_telemetry(host);
+
+                    let handles: Vec<Arc<RunningServerHandle>> = {
+                        svc.running.read().await.values().cloned().collect()
+                    };
+                    for handle in handles {
+                        let (cpu, ram) = svc.hardware.sample_process(handle.pid);
+                        let metrics = handle.snapshot_metrics(cpu, ram).await;
+                        svc.events.emit_server_metrics(metrics);
+
+                        // Poll TPS every 30s on Paper/Purpur/Folia while online
+                        if tick_count % 15 == 0 {
+                            let status = *handle.status.read().await;
+                            if status == ServerStatus::Online {
+                                if let Ok(Some(srv)) = svc.repo.get_server(&handle.server_id) {
+                                    if matches!(
+                                        srv.engine,
+                                        ServerEngine::Paper
+                                            | ServerEngine::Purpur
+                                            | ServerEngine::Folia
+                                    ) {
+                                        let _ = handle.send_command("tps").await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        // 2. Maintenance & Auto-backup scheduler loop (every 30 seconds)
+        {
+            let svc = Arc::downgrade(self);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    let Some(svc) = svc.upgrade() else {
+                        break;
+                    };
+                    svc.tick_schedulers().await;
+                }
+            });
+        }
+    }
+
+    async fn tick_schedulers(self: &Arc<Self>) {
+        let Ok(servers) = self.repo.list_servers() else {
+            return;
+        };
+        let now_local = Local::now();
+        let current_hhmm = now_local.format("%H:%M").to_string();
+        let today_key = now_local.format("%Y-%m-%d").to_string();
+
+        for server in servers {
+            let handle = self.running.read().await.get(&server.id).cloned();
+            let Some(running_handle) = handle else {
+                continue;
+            };
+            if *running_handle.status.read().await != ServerStatus::Online {
+                continue;
+            }
+
+            // Auto-backup interval check
+            if server.reliability.auto_backup_enabled
+                && server.reliability.auto_backup_interval_mins > 0
+            {
+                let interval =
+                    Duration::from_secs(u64::from(server.reliability.auto_backup_interval_mins) * 60);
+                let due = {
+                    let map = self.last_backup_at.lock().await;
+                    map.get(&server.id)
+                        .map(|t| t.elapsed() >= interval)
+                        .unwrap_or_else(|| running_handle.started_at.elapsed() >= interval)
+                };
+                if due {
+                    self.last_backup_at
+                        .lock()
+                        .await
+                        .insert(server.id.clone(), Instant::now());
+                    let svc_c = Arc::clone(self);
+                    let sid = server.id.clone();
+                    tokio::spawn(async move {
+                        let _ = svc_c
+                            .create_backup(
+                                &sid,
+                                BackupTrigger::Scheduled,
+                                Some("Scheduled automatic hot-backup".into()),
+                            )
+                            .await;
+                    });
+                }
+            }
+
+            // Scheduled daily maintenance restart
+            if server.reliability.scheduled_restart_enabled
+                && server.reliability.scheduled_restart_time == current_hhmm
+            {
+                let already_ran_today = {
+                    let map = self.last_scheduled_restart_day.lock().await;
+                    map.get(&server.id).map(String::as_str) == Some(today_key.as_str())
+                };
+                if !already_ran_today {
+                    self.last_scheduled_restart_day
+                        .lock()
+                        .await
+                        .insert(server.id.clone(), today_key.clone());
+                    let svc_c = Arc::clone(self);
+                    let sid = server.id.clone();
+                    tokio::spawn(async move {
+                        let _ = svc_c.run_graceful_scheduled_restart(&sid).await;
+                    });
+                }
+            }
+        }
+    }
+
+    async fn run_graceful_scheduled_restart(self: &Arc<Self>, server_id: &str) -> DomainResult<()> {
+        let Some(handle) = self.running.read().await.get(server_id).cloned() else {
+            return Ok(());
+        };
+        let _ = handle
+            .send_command("say [AetherCore] Scheduled maintenance restart in 5 minutes.")
+            .await;
+        tokio::time::sleep(Duration::from_secs(240)).await;
+        if self.running.read().await.contains_key(server_id) {
+            let _ = handle
+                .send_command("say [AetherCore] Server restarting in 1 minute. Please reach safety!")
+                .await;
+            tokio::time::sleep(Duration::from_secs(50)).await;
+        }
+        if self.running.read().await.contains_key(server_id) {
+            let _ = handle
+                .send_command("say [AetherCore] Server restarting in 10 seconds...")
+                .await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let _ = self.restart_server(server_id).await;
+        }
+        Ok(())
+    }
+
+    async fn handle_server_exit(
+        self: &Arc<Self>,
+        server_id: &str,
+        exit_code: Option<i32>,
+        manual_stop: bool,
+        fatal_reason: Option<String>,
+    ) {
+        self.running.write().await.remove(server_id);
+        self.anti_sleep.release();
+
+        let Ok(Some(server)) = self.repo.get_server(server_id) else {
+            return;
+        };
+
+        if manual_stop || exit_code == Some(0) {
+            self.watchdog_restarts.lock().await.remove(server_id);
+            let line = self
+                .logs
+                .push(
+                    server_id,
+                    LogLevel::System,
+                    "[AetherCore] Server stopped cleanly.".into(),
+                )
+                .await;
+            self.events.emit_console_log(line);
+            return;
+        }
+
+        // Write crash diagnostics report
+        let crash_dir = Path::new(&server.server_dir).join("crash-reports");
+        let _ = tokio::fs::create_dir_all(&crash_dir).await;
+        let ts = Utc::now().format("%Y%m%d-%H%M%S");
+        let report_path = crash_dir.join(format!("aethercore-watchdog-{ts}.log"));
+        let report = format!(
+            "AetherCore Watchdog Crash Report\nTimestamp: {}\nServer: {} ({})\nExit Code: {:?}\nReason: {}\n",
+            Utc::now().to_rfc3339(),
+            server.name,
+            server.id,
+            exit_code,
+            fatal_reason
+                .clone()
+                .unwrap_or_else(|| "Unexpected JVM termination".into())
+        );
+        let _ = tokio::fs::write(&report_path, report).await;
+
+        if !server.reliability.watchdog_enabled {
+            return;
+        }
+
+        let attempt = {
+            let mut map = self.watchdog_restarts.lock().await;
+            let count = map.entry(server_id.to_string()).or_insert(0);
+            *count += 1;
+            *count
+        };
+
+        if attempt > server.reliability.watchdog_max_restarts {
+            let msg = format!(
+                "[AetherCore Watchdog] Crash limit reached ({}/{}). Auto-restart paused. See {}",
+                attempt - 1,
+                server.reliability.watchdog_max_restarts,
+                report_path.display()
+            );
+            let line = self.logs.push(server_id, LogLevel::Error, msg).await;
+            self.events.emit_console_log(line);
+            return;
+        }
+
+        let backoff_secs = (5u64 * (1u64 << (attempt - 1).min(4))).min(60);
+        let msg = format!(
+            "[AetherCore Watchdog] Abnormal exit ({exit_code:?}). Restarting in {backoff_secs}s (attempt {attempt}/{})...",
+            server.reliability.watchdog_max_restarts
+        );
+        let line = self.logs.push(server_id, LogLevel::Warn, msg).await;
+        self.events.emit_console_log(line);
+
+        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+        if let Err(e) = self.start_server(server_id).await {
+            let err_line = self
+                .logs
+                .push(
+                    server_id,
+                    LogLevel::Error,
+                    format!("[AetherCore Watchdog] Restart failed: {e}"),
+                )
+                .await;
+            self.events.emit_console_log(err_line);
+        }
+    }
+
+    // =========================================================================
+    // System, Telemetry & Java Runtime Provisioning
+    // =========================================================================
+
+    pub fn get_host_telemetry(&self) -> HostTelemetry {
+        self.hardware
+            .sample(&self.app_data_dir, 85.0, self.anti_sleep.is_active())
+    }
+
+    pub fn get_recommended_ram(&self) -> (u32, u32) {
+        self.hardware.recommended_ram_bounds_mb()
+    }
+
+    pub fn detect_java(&self) -> Vec<JavaRuntimeInfo> {
+        detect_java_runtimes(&self.runtimes_dir())
+    }
+
+    pub async fn provision_java(&self, major_version: u32) -> DomainResult<JavaRuntimeInfo> {
+        let task_id = format!("jdk-{major_version}");
+        let events = Arc::clone(&self.events);
+        let label = format!("Eclipse Temurin JDK {major_version}");
+        let info = provision_temurin_jdk(
+            &self.http,
+            &self.runtimes_dir(),
+            major_version,
+            move |downloaded, total| {
+                let pct = total
+                    .filter(|&t| t > 0)
+                    .map(|t| (downloaded as f32 / t as f32) * 100.0)
+                    .unwrap_or(0.0);
+                events.emit_download_progress(DownloadProgressEvent {
+                    task_id: task_id.clone(),
+                    server_id: None,
+                    label: label.clone(),
+                    downloaded_bytes: downloaded,
+                    total_bytes: total,
+                    progress_pct: pct,
+                    done: false,
+                });
+            },
+        )
+        .await?;
+
+        self.events.emit_download_progress(DownloadProgressEvent {
+            task_id: format!("jdk-{major_version}"),
+            server_id: None,
+            label: format!("Eclipse Temurin JDK {major_version} ready"),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            progress_pct: 100.0,
+            done: true,
+        });
+        Ok(info)
+    }
+
+    // =========================================================================
+    // Engine Catalog & Server CRUD
+    // =========================================================================
+
+    pub async fn fetch_versions(&self, engine: ServerEngine) -> DomainResult<Vec<String>> {
+        fetch_engine_versions(&self.http, engine).await
+    }
+
+    pub async fn list_servers(&self) -> DomainResult<Vec<ServerSummary>> {
+        let servers = self.repo.list_servers()?;
+        let running = self.running.read().await;
+        let tunnel_map = self.tunnel_snapshots.read().await;
+        let mut summaries = Vec::with_capacity(servers.len());
+
+        for inst in servers {
+            let (status, online_players, tps, mspt) = if let Some(h) = running.get(&inst.id) {
+                let st = *h.status.read().await;
+                let players = h.players.read().await.len() as u32;
+                let tps = *h.tps.read().await;
+                let mspt = *h.mspt.read().await;
+                (st, players, tps, mspt)
+            } else {
+                (ServerStatus::Offline, 0, None, None)
+            };
+            let pending = self
+                .repo
+                .list_staged(&inst.id)
+                .map(|v| v.len())
+                .unwrap_or(0);
+            let tunnel_connected = tunnel_map
+                .get(&inst.id)
+                .map(|t| t.active)
+                .unwrap_or(false);
+
+            summaries.push(ServerSummary {
+                instance: inst,
+                status,
+                online_players,
+                tps,
+                mspt,
+                pending_changes_count: pending,
+                tunnel_connected,
+            });
+        }
+        Ok(summaries)
+    }
+
+    pub async fn create_server(&self, req: CreateServerRequest) -> DomainResult<ServerInstance> {
+        if !req.accept_eula {
+            return Err(DomainError::Validation(
+                "You must accept the Minecraft EULA to create a server".into(),
+            ));
+        }
+        validate_port(req.java_port, "Java TCP")?;
+        if req.crossplay.enabled && req.crossplay.install_geyser {
+            validate_port(req.crossplay.bedrock_port, "Bedrock UDP")?;
+        }
+
+        let base_slug = sanitize_slug(&req.name)?;
+        let existing = self.repo.list_servers()?;
+        let mut slug = base_slug.clone();
+        let mut suffix = 2u32;
+        while existing.iter().any(|s| s.slug == slug) {
+            slug = format!("{base_slug}-{suffix}");
+            suffix += 1;
+        }
+
+        let server_dir = self.servers_root_dir().join(&slug);
+        tokio::fs::create_dir_all(&server_dir).await?;
+
+        let server_id = Uuid::new_v4().to_string();
+        let task_id = format!("create-{server_id}");
+
+        // 1. Resolve & download engine server jar
+        let artifact =
+            resolve_engine_artifact(&self.http, req.engine, &req.minecraft_version).await?;
+        let events_c = Arc::clone(&self.events);
+        let sid_c = server_id.clone();
+        let label = format!("Downloading {} {}", req.engine.as_str(), req.minecraft_version);
+        let task_id_c = task_id.clone();
+
+        download_engine_artifact(&self.http, &artifact, &server_dir, move |dl, total| {
+            let pct = total
+                .filter(|&t| t > 0)
+                .map(|t| (dl as f32 / t as f32) * 70.0)
+                .unwrap_or(20.0);
+            events_c.emit_download_progress(DownloadProgressEvent {
+                task_id: task_id_c.clone(),
+                server_id: Some(sid_c.clone()),
+                label: label.clone(),
+                downloaded_bytes: dl,
+                total_bytes: total,
+                progress_pct: pct,
+                done: false,
+            });
+        })
+        .await?;
+
+        // 2. Write EULA
+        write_eula(&server_dir, true)?;
+
+        // 3. Install Universal Cross-Play stack if enabled
+        if req.crossplay.enabled {
+            let events_c = Arc::clone(&self.events);
+            let sid_c = server_id.clone();
+            let task_id_c = task_id.clone();
+            let _outcome = install_crossplay_suite(
+                &self.http,
+                &server_dir,
+                req.engine,
+                &req.minecraft_version,
+                &req.crossplay,
+                move |msg| {
+                    events_c.emit_download_progress(DownloadProgressEvent {
+                        task_id: task_id_c.clone(),
+                        server_id: Some(sid_c.clone()),
+                        label: msg,
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        progress_pct: 85.0,
+                        done: false,
+                    });
+                },
+            )
+            .await?;
+        }
+
+        let now = Utc::now();
+        let mut net = crate::domain::server::NetworkConfig {
+            mode: req.network_mode,
+            java_port: req.java_port,
+            bedrock_port: req.crossplay.bedrock_port,
+            upnp_enabled: req.network_mode == NetworkMode::DirectUpnp,
+            ..Default::default()
+        };
+        if req.crossplay.enabled {
+            net.bedrock_port = req.crossplay.bedrock_port;
+        }
+
+        let instance = ServerInstance {
+            id: server_id.clone(),
+            name: req.name.trim().to_string(),
+            slug,
+            engine: req.engine,
+            minecraft_version: req.minecraft_version,
+            engine_build: Some(artifact.build_label),
+            server_dir: server_dir.to_string_lossy().into_owned(),
+            jar_filename: artifact.filename,
+            active_world: "world".to_string(),
+            java_path: None,
+            motd: req
+                .motd
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| "AetherCore Universal Cross-Play Server".to_string()),
+            max_players: req.max_players.unwrap_or(20).clamp(1, 500),
+            difficulty: "normal".to_string(),
+            gamemode: "survival".to_string(),
+            whitelist_enabled: false,
+            crossplay: req.crossplay,
+            performance: req.performance,
+            network: net,
+            reliability: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        let cpu_cores = self.get_host_telemetry().cpu_cores;
+        sync_all_server_configs(&instance, cpu_cores)?;
+        self.repo.upsert_server(&instance)?;
+
+        self.events.emit_download_progress(DownloadProgressEvent {
+            task_id,
+            server_id: Some(server_id),
+            label: "Server ready".to_string(),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            progress_pct: 100.0,
+            done: true,
+        });
+
+        Ok(instance)
+    }
+
+    pub async fn duplicate_server(
+        &self,
+        source_server_id: &str,
+        new_name: &str,
+    ) -> DomainResult<ServerInstance> {
+        if self.running.read().await.contains_key(source_server_id) {
+            return Err(DomainError::Conflict(
+                "Stop the server before duplicating to ensure consistent world files".into(),
+            ));
+        }
+        let source = self.require_server(source_server_id)?;
+        let base_slug = sanitize_slug(new_name)?;
+        let existing = self.repo.list_servers()?;
+        let mut slug = base_slug.clone();
+        let mut n = 2u32;
+        while existing.iter().any(|s| s.slug == slug) {
+            slug = format!("{base_slug}-{n}");
+            n += 1;
+        }
+
+        let dst_dir = self.servers_root_dir().join(&slug);
+        let src_dir = PathBuf::from(&source.server_dir);
+        let dst_clone = dst_dir.clone();
+        tokio::task::spawn_blocking(move || copy_server_tree(&src_dir, &dst_clone))
+            .await
+            .map_err(|e| DomainError::Internal(format!("Duplicate join error: {e}")))??;
+
+        let now = Utc::now();
+        let mut clone = source;
+        clone.id = Uuid::new_v4().to_string();
+        clone.name = new_name.trim().to_string();
+        clone.slug = slug;
+        clone.server_dir = dst_dir.to_string_lossy().into_owned();
+        clone.network.java_port = clone.network.java_port.saturating_add(1);
+        clone.network.bedrock_port = clone.network.bedrock_port.saturating_add(1);
+        clone.crossplay.bedrock_port = clone.network.bedrock_port;
+        clone.created_at = now;
+        clone.updated_at = now;
+
+        let cores = self.get_host_telemetry().cpu_cores;
+        sync_all_server_configs(&clone, cores)?;
+        self.repo.upsert_server(&clone)?;
+        Ok(clone)
+    }
+
+    pub async fn delete_server(&self, server_id: &str, delete_files: bool) -> DomainResult<()> {
+        if self.running.read().await.contains_key(server_id) {
+            return Err(DomainError::Conflict(
+                "Stop the server before deleting it".into(),
+            ));
+        }
+        let _ = self.stop_tunnel(server_id).await;
+        let server = self.require_server(server_id)?;
+        self.repo.delete_server(server_id)?;
+        if delete_files {
+            let dir = Path::new(&server.server_dir);
+            if dir.exists() {
+                tokio::fs::remove_dir_all(dir).await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn update_server_config(
+        &self,
+        mut updated: ServerInstance,
+    ) -> DomainResult<ServerInstance> {
+        validate_port(updated.network.java_port, "Java TCP")?;
+        validate_port(updated.crossplay.bedrock_port, "Bedrock UDP")?;
+        updated.network.bedrock_port = updated.crossplay.bedrock_port;
+        updated.updated_at = Utc::now();
+
+        let cores = self.get_host_telemetry().cpu_cores;
+        sync_all_server_configs(&updated, cores)?;
+        self.repo.upsert_server(&updated)?;
+
+        // Hot-reload notice if server is running
+        if let Some(handle) = self.running.read().await.get(&updated.id).cloned() {
+            let note = self
+                .logs
+                .push(
+                    &updated.id,
+                    LogLevel::System,
+                    "[AetherCore] Configuration synced to disk. Some settings (ports, RAM, world) apply on next restart.".into(),
+                )
+                .await;
+            self.events.emit_console_log(note);
+            let _ = handle;
+        }
+
+        Ok(updated)
+    }
+
+    // =========================================================================
+    // Server Runtime Lifecycle (Start, Stop, Safe Restart, Kill, Console, Players)
+    // =========================================================================
+
+    pub async fn start_server(self: &Arc<Self>, server_id: &str) -> DomainResult<()> {
+        if self.running.read().await.contains_key(server_id) {
+            return Err(DomainError::Conflict("Server is already running".into()));
+        }
+
+        let server = self.require_server(server_id)?;
+
+        // 1. Apply any pending staged mod/plugin operations atomically before JVM boots
+        let applied = apply_all_staged_operations(self.repo.as_ref(), &server)?;
+        if applied > 0 {
+            self.events.emit_pending_changes(PendingChangesEvent {
+                server_id: server.id.clone(),
+                count: 0,
+            });
+            let line = self
+                .logs
+                .push(
+                    server_id,
+                    LogLevel::System,
+                    format!("[AetherCore] Applied {applied} staged mod/plugin change(s) atomically."),
+                )
+                .await;
+            self.events.emit_console_log(line);
+        }
+
+        // 2. Resolve or auto-provision Eclipse Temurin JDK 21
+        let java_info = self.resolve_java_for_server(&server).await?;
+
+        // 3. Sync configs + generate optimized JVM flags
+        let telemetry = self.get_host_telemetry();
+        sync_all_server_configs(&server, telemetry.cpu_cores)?;
+        let (_rec, safe_max_mb) = self.hardware.recommended_ram_bounds_mb();
+        let jvm_args = build_jvm_flags(&server.performance, java_info.major_version, safe_max_mb)?;
+
+        // 4. Acquire OS anti-sleep if enabled
+        if server.reliability.anti_sleep_enabled {
+            self.anti_sleep.acquire();
+        }
+
+        // 5. Start networking mode (Playit tunnel or UPnP) automatically
+        let _ = self.start_tunnel_for_server(&server).await;
+
+        let boot_line = self
+            .logs
+            .push(
+                server_id,
+                LogLevel::System,
+                format!(
+                    "[AetherCore] Booting {} ({} {}) with Java {} [{}]...",
+                    server.name,
+                    server.engine.as_str(),
+                    server.minecraft_version,
+                    java_info.major_version,
+                    jvm_args.join(" ")
+                ),
+            )
+            .await;
+        self.events.emit_console_log(boot_line);
+
+        let observer: Arc<dyn RunnerObserver> = Arc::new(ServiceRunnerObserver {
+            service: Arc::downgrade(self),
+        });
+
+        let handle = spawn_jvm_server(
+            server.id.clone(),
+            PathBuf::from(&server.server_dir),
+            java_info.path,
+            jvm_args,
+            server.jar_filename.clone(),
+            server.crossplay.floodgate_prefix.clone(),
+            Arc::clone(&self.logs),
+            observer,
+        )
+        .await;
+
+        match handle {
+            Ok(h) => {
+                self.running.write().await.insert(server.id.clone(), h);
+                Ok(())
+            }
+            Err(e) => {
+                if server.reliability.anti_sleep_enabled {
+                    self.anti_sleep.release();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn resolve_java_for_server(&self, server: &ServerInstance) -> DomainResult<JavaRuntimeInfo> {
+        if let Some(custom_path) = &server.java_path {
+            if let Some(info) = probe_java_binary(Path::new(custom_path), false) {
+                return Ok(info);
+            }
+        }
+        let detected = self.detect_java();
+        if let Some(best) = detected.into_iter().find(|j| j.major_version >= 21) {
+            return Ok(best);
+        }
+        // Automatically download Eclipse Temurin JDK 21 if no Java 21+ is found!
+        let line = self
+            .logs
+            .push(
+                &server.id,
+                LogLevel::System,
+                "[AetherCore] No Java 21+ runtime detected — provisioning Eclipse Temurin JDK 21 automatically...".into(),
+            )
+            .await;
+        self.events.emit_console_log(line);
+        self.provision_java(21).await
+    }
+
+    pub async fn stop_server(&self, server_id: &str) -> DomainResult<()> {
+        let Some(handle) = self.running.read().await.get(server_id).cloned() else {
+            return Ok(());
+        };
+        handle.manual_stop_requested.store(true, Ordering::SeqCst);
+        *handle.status.write().await = ServerStatus::Stopping;
+        self.events.emit_server_status(ServerStatusEvent {
+            server_id: server_id.to_string(),
+            status: ServerStatus::Stopping,
+        });
+
+        let _ = handle.send_command("stop").await;
+
+        // Wait up to 30 seconds for clean save & exit
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if !self.running.read().await.contains_key(server_id) {
+                let _ = self.stop_tunnel(server_id).await;
+                return Ok(());
+            }
+        }
+
+        // Fallback force kill if hung
+        handle.request_kill().await;
+        let _ = self.stop_tunnel(server_id).await;
+        Ok(())
+    }
+
+    pub async fn restart_server(self: &Arc<Self>, server_id: &str) -> DomainResult<()> {
+        self.events.emit_server_status(ServerStatusEvent {
+            server_id: server_id.to_string(),
+            status: ServerStatus::Restarting,
+        });
+        if self.running.read().await.contains_key(server_id) {
+            self.stop_server(server_id).await?;
+            // Give OS file descriptors a short beat to release cleanly on Windows/Linux
+            tokio::time::sleep(Duration::from_millis(750)).await;
+        }
+        self.start_server(server_id).await
+    }
+
+    pub async fn kill_server(&self, server_id: &str) -> DomainResult<()> {
+        if let Some(handle) = self.running.read().await.get(server_id).cloned() {
+            handle.request_kill().await;
+        }
+        let _ = self.stop_tunnel(server_id).await;
+        Ok(())
+    }
+
+    pub async fn send_console_command(&self, server_id: &str, command: &str) -> DomainResult<()> {
+        let clean = sanitize_console_command(command)?;
+        let handle = self
+            .running
+            .read()
+            .await
+            .get(server_id)
+            .cloned()
+            .ok_or_else(|| DomainError::Conflict("Server is offline".into()))?;
+
+        let echo = self
+            .logs
+            .push(server_id, LogLevel::System, format!("> {clean}"))
+            .await;
+        self.events.emit_console_log(echo);
+        handle.send_command(&clean).await
+    }
+
+    pub async fn get_console_logs(&self, server_id: &str, limit: usize) -> Vec<ConsoleLogLine> {
+        self.logs.get_recent(server_id, limit).await
+    }
+
+    pub async fn export_console_logs(&self, server_id: &str, dest_path: &Path) -> DomainResult<usize> {
+        let lines = self.logs.get_recent(server_id, 5000).await;
+        let content = lines
+            .iter()
+            .map(|l| format!("[{}] [{:?}] {}", l.timestamp.to_rfc3339(), l.level, l.clean))
+            .collect::<Vec<_>>()
+            .join("\n");
+        tokio::fs::write(dest_path, content).await?;
+        Ok(lines.len())
+    }
+
+    pub async fn player_action(
+        &self,
+        server_id: &str,
+        action: &str,
+        player: &str,
+        extra: Option<&str>,
+    ) -> DomainResult<()> {
+        let safe_player = sanitize_console_command(player)?;
+        if safe_player.contains(char::is_whitespace) {
+            return Err(DomainError::Validation("Invalid player username".into()));
+        }
+        let cmd = match action {
+            "kick" => match extra.filter(|s| !s.trim().is_empty()) {
+                Some(reason) => format!("kick {safe_player} {}", sanitize_console_command(reason)?),
+                None => format!("kick {safe_player} Kicked by AetherCore operator"),
+            },
+            "ban" => match extra.filter(|s| !s.trim().is_empty()) {
+                Some(reason) => format!("ban {safe_player} {}", sanitize_console_command(reason)?),
+                None => format!("ban {safe_player} Banned by AetherCore operator"),
+            },
+            "op" => format!("op {safe_player}"),
+            "deop" => format!("deop {safe_player}"),
+            "whitelist-add" => format!("whitelist add {safe_player}"),
+            "whitelist-remove" => format!("whitelist remove {safe_player}"),
+            "tp" => {
+                let target = sanitize_console_command(extra.unwrap_or("0 100 0"))?;
+                format!("tp {safe_player} {target}")
+            }
+            _ => {
+                return Err(DomainError::Validation(format!(
+                    "Unsupported player action: {action}"
+                )))
+            }
+        };
+        self.send_console_command(server_id, &cmd).await
+    }
+
+    // =========================================================================
+    // Networking, Playit.gg Tunnel, UPnP IGD & Port Diagnostics
+    // =========================================================================
+
+    pub async fn get_tunnel_status(&self, server_id: &str) -> DomainResult<TunnelStatus> {
+        if let Some(snap) = self.tunnel_snapshots.read().await.get(server_id).cloned() {
+            return Ok(snap);
+        }
+        let server = self.require_server(server_id)?;
+        Ok(build_idle_tunnel_status(&server))
+    }
+
+    pub async fn start_tunnel(&self, server_id: &str) -> DomainResult<TunnelStatus> {
+        let server = self.require_server(server_id)?;
+        self.start_tunnel_for_server(&server).await
+    }
+
+    async fn start_tunnel_for_server(&self, server: &ServerInstance) -> DomainResult<TunnelStatus> {
+        match server.network.mode {
+            NetworkMode::PlayitTunnel => {
+                if let Some(existing) = self.tunnels.read().await.get(&server.id) {
+                    return Ok(existing.status.read().await.clone());
+                }
+                let bin = ensure_playit_binary(&self.http, &self.bin_dir(), |_, _| {}).await?;
+                let secret_path = Path::new(&server.server_dir)
+                    .join(".aethercore")
+                    .join("playit.toml");
+
+                let events_c = Arc::clone(&self.events);
+                let sid_c = server.id.clone();
+                let handle = start_playit_agent(
+                    server.id.clone(),
+                    &bin,
+                    &secret_path,
+                    server.network.playit_java_address.clone(),
+                    server.network.playit_bedrock_address.clone(),
+                    server.network.playit_bedrock_port,
+                    move |status| {
+                        events_c.emit_tunnel_status(status);
+                    },
+                )
+                .await?;
+
+                let snap = handle.status.read().await.clone();
+                self.tunnels.write().await.insert(sid_c.clone(), handle);
+                self.tunnel_snapshots
+                    .write()
+                    .await
+                    .insert(sid_c, snap.clone());
+                Ok(snap)
+            }
+            NetworkMode::DirectUpnp => {
+                let bedrock = server
+                    .crossplay
+                    .enabled
+                    .then_some(server.network.bedrock_port);
+                let lease = map_upnp_ports(server.network.java_port, bedrock).await?;
+                let snap = TunnelStatus {
+                    server_id: server.id.clone(),
+                    mode: NetworkMode::DirectUpnp,
+                    active: lease.java_tcp_mapped,
+                    claim_url: None,
+                    java_endpoint: Some(format!("{}:{}", lease.external_ip, server.network.java_port)),
+                    bedrock_host: Some(lease.external_ip.clone()),
+                    bedrock_port: Some(server.network.bedrock_port),
+                    latency_ms: None,
+                    public_ip: Some(lease.external_ip),
+                    upnp_mapped: lease.java_tcp_mapped,
+                    message: if lease.java_tcp_mapped && lease.bedrock_udp_mapped {
+                        "UPnP TCP + UDP ports mapped cleanly".into()
+                    } else {
+                        "Partial UPnP mapping — verify router IGD settings".into()
+                    },
+                };
+                self.tunnel_snapshots
+                    .write()
+                    .await
+                    .insert(server.id.clone(), snap.clone());
+                self.events.emit_tunnel_status(snap.clone());
+                Ok(snap)
+            }
+            NetworkMode::CustomRelay => {
+                let host = server
+                    .network
+                    .custom_relay_host
+                    .clone()
+                    .unwrap_or_else(|| "127.0.0.1".into());
+                let jport = server
+                    .network
+                    .custom_relay_java_port
+                    .unwrap_or(server.network.java_port);
+                let bport = server
+                    .network
+                    .custom_relay_bedrock_port
+                    .unwrap_or(server.network.bedrock_port);
+                let snap = TunnelStatus {
+                    server_id: server.id.clone(),
+                    mode: NetworkMode::CustomRelay,
+                    active: true,
+                    claim_url: None,
+                    java_endpoint: Some(format!("{host}:{jport}")),
+                    bedrock_host: Some(host),
+                    bedrock_port: Some(bport),
+                    latency_ms: None,
+                    public_ip: None,
+                    upnp_mapped: false,
+                    message: "Custom Relay / FRP endpoint active".into(),
+                };
+                self.tunnel_snapshots
+                    .write()
+                    .await
+                    .insert(server.id.clone(), snap.clone());
+                self.events.emit_tunnel_status(snap.clone());
+                Ok(snap)
+            }
+        }
+    }
+
+    pub async fn stop_tunnel(&self, server_id: &str) -> DomainResult<()> {
+        if let Some(handle) = self.tunnels.write().await.remove(server_id) {
+            handle.stop().await;
+        }
+        if let Ok(Some(server)) = self.repo.get_server(server_id) {
+            if server.network.mode == NetworkMode::DirectUpnp {
+                let bedrock = server
+                    .crossplay
+                    .enabled
+                    .then_some(server.network.bedrock_port);
+                unmap_upnp_ports(server.network.java_port, bedrock).await;
+            }
+            let idle = build_idle_tunnel_status(&server);
+            self.tunnel_snapshots
+                .write()
+                .await
+                .insert(server_id.to_string(), idle.clone());
+            self.events.emit_tunnel_status(idle);
+        }
+        Ok(())
+    }
+
+    pub async fn check_server_ports(&self, server_id: &str) -> DomainResult<PortCheckReport> {
+        let server = self.require_server(server_id)?;
+        let endpoint = self
+            .tunnel_snapshots
+            .read()
+            .await
+            .get(server_id)
+            .and_then(|t| t.java_endpoint.clone());
+        Ok(check_ports_and_latency(
+            server.network.java_port,
+            server.network.bedrock_port,
+            endpoint.as_deref(),
+        )
+        .await)
+    }
+
+    // =========================================================================
+    // Mods & Plugins Browser, Live Hot-Staging, and Chunky / Live Map Tools
+    // =========================================================================
+
+    pub async fn list_installed_addons(&self, server_id: &str) -> DomainResult<Vec<InstalledAddon>> {
+        let server = self.require_server(server_id)?;
+        let dir = addon_dir_for(&server);
+        let staged = self.repo.list_staged(server_id)?;
+        let mut addons = Vec::new();
+
+        if dir.exists() {
+            for entry in std::fs::read_dir(&dir)?.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let filename = entry.file_name().to_string_lossy().into_owned();
+                let lower = filename.to_ascii_lowercase();
+                if !lower.ends_with(".jar") && !lower.ends_with(".jar.disabled") {
+                    continue;
+                }
+                let enabled = !lower.ends_with(".disabled");
+                let display_name = filename
+                    .trim_end_matches(".disabled")
+                    .trim_end_matches(".jar")
+                    .to_string();
+                let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                let is_core_crossplay = CORE_CROSSPLAY_PREFIXES
+                    .iter()
+                    .any(|p| lower.starts_with(p));
+                let pending_action = staged
+                    .iter()
+                    .rfind(|op| op.target_filename == filename)
+                    .map(|op| op.action);
+
+                addons.push(InstalledAddon {
+                    filename,
+                    display_name,
+                    enabled,
+                    size_bytes,
+                    source: None,
+                    project_id: None,
+                    version_id: None,
+                    version_number: None,
+                    is_core_crossplay,
+                    pending_action,
+                });
+            }
+        }
+        addons.sort_by(|a, b| {
+            b.is_core_crossplay
+                .cmp(&a.is_core_crossplay)
+                .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+        });
+        Ok(addons)
+    }
+
+    pub fn list_staged_operations(&self, server_id: &str) -> DomainResult<Vec<StagedOperation>> {
+        self.repo.list_staged(server_id)
+    }
+
+    pub fn discard_staged_operation(&self, server_id: &str, op_id: &str) -> DomainResult<()> {
+        let ops = self.repo.list_staged(server_id)?;
+        if let Some(op) = ops.iter().find(|o| o.id == op_id) {
+            if let Some(path) = &op.staged_file_path {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        self.repo.remove_staged(op_id)?;
+        let remaining = self.repo.list_staged(server_id)?.len();
+        self.events.emit_pending_changes(PendingChangesEvent {
+            server_id: server_id.to_string(),
+            count: remaining,
+        });
+        Ok(())
+    }
+
+    pub async fn search_remote_addons(
+        &self,
+        server_id: &str,
+        query: &str,
+        source: AddonSource,
+    ) -> DomainResult<Vec<RemoteAddon>> {
+        let server = self.require_server(server_id)?;
+        match source {
+            AddonSource::Modrinth => {
+                search_modrinth(&self.http, query, server.engine, &server.minecraft_version, 20)
+                    .await
+            }
+            AddonSource::Hangar => {
+                search_hangar(&self.http, query, &server.minecraft_version, 20).await
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// Installs a remote Modrinth or Hangar addon (plus required Modrinth dependencies).
+    /// Automatically stages into `.aethercore/staging/` when the server is running!
+    pub async fn install_remote_addon(
+        &self,
+        server_id: &str,
+        source: AddonSource,
+        project_id: &str,
+        title: &str,
+    ) -> DomainResult<bool> {
+        let server = self.require_server(server_id)?;
+        let is_running = self.running.read().await.contains_key(server_id);
+        let temp_dir = self.app_data_dir.join("cache").join("addon_dl");
+        tokio::fs::create_dir_all(&temp_dir).await?;
+
+        let mut any_staged = false;
+
+        match source {
+            AddonSource::Modrinth => {
+                let (ver, file) = resolve_modrinth_latest_version(
+                    &self.http,
+                    project_id,
+                    server.engine,
+                    &server.minecraft_version,
+                )
+                .await?;
+
+                let safe_name = sanitize_filename(&file.filename)?;
+                let tmp_path = temp_dir.join(&safe_name);
+                self.http
+                    .download_file(&file.url, &tmp_path, None, |_, _| {})
+                    .await?;
+
+                let staged = queue_or_apply_file_install(
+                    self.repo.as_ref(),
+                    &server,
+                    is_running,
+                    &tmp_path,
+                    &safe_name,
+                    format!("Install {title} ({})", ver.version_number),
+                )?;
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                any_staged |= staged;
+
+                // Automatically resolve required Modrinth dependencies
+                for dep in ver
+                    .dependencies
+                    .into_iter()
+                    .filter(|d| d.dependency_type == "required")
+                {
+                    if let Some(dep_pid) = dep.project_id {
+                        if let Ok((dver, dfile)) = resolve_modrinth_latest_version(
+                            &self.http,
+                            &dep_pid,
+                            server.engine,
+                            &server.minecraft_version,
+                        )
+                        .await
+                        {
+                            if let Ok(dname) = sanitize_filename(&dfile.filename) {
+                                let dtmp = temp_dir.join(&dname);
+                                if self
+                                    .http
+                                    .download_file(&dfile.url, &dtmp, None, |_, _| {})
+                                    .await
+                                    .is_ok()
+                                {
+                                    if let Ok(dstaged) = queue_or_apply_file_install(
+                                        self.repo.as_ref(),
+                                        &server,
+                                        is_running,
+                                        &dtmp,
+                                        &dname,
+                                        format!("Install dependency {dep_pid} ({})", dver.version_number),
+                                    ) {
+                                        any_staged |= dstaged;
+                                    }
+                                    let _ = tokio::fs::remove_file(&dtmp).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            AddonSource::Hangar => {
+                let artifact = resolve_hangar_latest(&self.http, project_id).await?;
+                let safe_name = sanitize_filename(&artifact.filename)?;
+                let tmp_path = temp_dir.join(&safe_name);
+                self.http
+                    .download_file(
+                        &artifact.download_url,
+                        &tmp_path,
+                        artifact.sha256.as_deref(),
+                        |_, _| {},
+                    )
+                    .await?;
+                any_staged = queue_or_apply_file_install(
+                    self.repo.as_ref(),
+                    &server,
+                    is_running,
+                    &tmp_path,
+                    &safe_name,
+                    format!("Install {title} ({})", artifact.version_name),
+                )?;
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+            }
+            _ => {
+                return Err(DomainError::Validation(
+                    "Unsupported remote addon source".into(),
+                ))
+            }
+        }
+
+        if any_staged {
+            let count = self.repo.list_staged(server_id)?.len();
+            self.events.emit_pending_changes(PendingChangesEvent {
+                server_id: server_id.to_string(),
+                count,
+            });
+        }
+        Ok(any_staged)
+    }
+
+    pub async fn upload_local_addon(&self, server_id: &str, local_path: &Path) -> DomainResult<bool> {
+        let server = self.require_server(server_id)?;
+        let filename = local_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| DomainError::Validation("Invalid .jar file path".into()))?;
+        if !filename.to_ascii_lowercase().ends_with(".jar") {
+            return Err(DomainError::Validation(
+                "Only .jar plugin/mod files can be uploaded".into(),
+            ));
+        }
+        let is_running = self.running.read().await.contains_key(server_id);
+        let staged = queue_or_apply_file_install(
+            self.repo.as_ref(),
+            &server,
+            is_running,
+            local_path,
+            filename,
+            format!("Upload local addon `{filename}`"),
+        )?;
+        if staged {
+            let count = self.repo.list_staged(server_id)?.len();
+            self.events.emit_pending_changes(PendingChangesEvent {
+                server_id: server_id.to_string(),
+                count,
+            });
+        }
+        Ok(staged)
+    }
+
+    pub async fn toggle_addon(&self, server_id: &str, filename: &str) -> DomainResult<bool> {
+        let server = self.require_server(server_id)?;
+        let is_running = self.running.read().await.contains_key(server_id);
+        let staged = queue_or_apply_toggle(self.repo.as_ref(), &server, is_running, filename)?;
+        if staged {
+            let count = self.repo.list_staged(server_id)?.len();
+            self.events.emit_pending_changes(PendingChangesEvent {
+                server_id: server_id.to_string(),
+                count,
+            });
+        }
+        Ok(staged)
+    }
+
+    pub async fn remove_addon(&self, server_id: &str, filename: &str) -> DomainResult<bool> {
+        let server = self.require_server(server_id)?;
+        let is_running = self.running.read().await.contains_key(server_id);
+        let staged = queue_or_apply_remove(self.repo.as_ref(), &server, is_running, filename)?;
+        if staged {
+            let count = self.repo.list_staged(server_id)?.len();
+            self.events.emit_pending_changes(PendingChangesEvent {
+                server_id: server_id.to_string(),
+                count,
+            });
+        }
+        Ok(staged)
+    }
+
+    /// 1-click installer for Chunky, Distant Horizons Server Support, BlueMap, or Squaremap.
+    pub async fn install_curated_tool(&self, server_id: &str, tool: &str) -> DomainResult<bool> {
+        let server = self.require_server(server_id)?;
+        let slug = match tool {
+            "chunky" => "chunky",
+            "distant-horizons" => {
+                if server.engine.supports_plugins() {
+                    "distant-horizons-support"
+                } else {
+                    "distanthorizons"
+                }
+            }
+            "bluemap" => "bluemap",
+            "squaremap" => "squaremap",
+            _ => {
+                return Err(DomainError::Validation(format!(
+                    "Unknown curated tool: {tool}"
+                )))
+            }
+        };
+
+        let is_running = self.running.read().await.contains_key(server_id);
+        if !is_running {
+            let target = addon_dir_for(&server);
+            install_curated_addon(
+                &self.http,
+                &target,
+                server.engine,
+                &server.minecraft_version,
+                slug,
+            )
+            .await?;
+            return Ok(false);
+        }
+
+        let tmp = self.app_data_dir.join("cache").join("curated");
+        let filename = install_curated_addon(
+            &self.http,
+            &tmp,
+            server.engine,
+            &server.minecraft_version,
+            slug,
+        )
+        .await?;
+        let staged = queue_or_apply_file_install(
+            self.repo.as_ref(),
+            &server,
+            true,
+            &tmp.join(&filename),
+            &filename,
+            format!("Install {tool} ({filename})"),
+        )?;
+        let _ = tokio::fs::remove_file(tmp.join(&filename)).await;
+        if staged {
+            let count = self.repo.list_staged(server_id)?.len();
+            self.events.emit_pending_changes(PendingChangesEvent {
+                server_id: server_id.to_string(),
+                count,
+            });
+        }
+        Ok(staged)
+    }
+
+    pub async fn start_chunky_pregen(
+        &self,
+        server_id: &str,
+        world: &str,
+        radius_blocks: u32,
+    ) -> DomainResult<()> {
+        let safe_world = sanitize_slug(world)?;
+        let clamped_radius = radius_blocks.clamp(500, 30_000);
+        let handle = self
+            .running
+            .read()
+            .await
+            .get(server_id)
+            .cloned()
+            .ok_or_else(|| {
+                DomainError::Conflict("Start the server before launching Chunky pre-generation".into())
+            })?;
+        handle
+            .chunky_radius
+            .store(u64::from(clamped_radius), Ordering::Relaxed);
+        handle
+            .send_command(&format!("chunky world {safe_world}"))
+            .await?;
+        handle
+            .send_command(&format!("chunky radius {clamped_radius}"))
+            .await?;
+        handle.send_command("chunky start").await?;
+        Ok(())
+    }
+
+    pub async fn cancel_chunky_pregen(&self, server_id: &str) -> DomainResult<()> {
+        let handle = self
+            .running
+            .read()
+            .await
+            .get(server_id)
+            .cloned()
+            .ok_or_else(|| DomainError::Conflict("Server is offline".into()))?;
+        handle.send_command("chunky cancel").await?;
+        *handle.chunky.write().await = None;
+        Ok(())
+    }
+
+    // =========================================================================
+    // World Manager
+    // =========================================================================
+
+    pub fn list_worlds(&self, server_id: &str) -> DomainResult<Vec<WorldInfo>> {
+        let server = self.require_server(server_id)?;
+        world_service::list_worlds(&server)
+    }
+
+    pub async fn create_world(
+        &self,
+        server_id: &str,
+        req: CreateWorldRequest,
+    ) -> DomainResult<WorldInfo> {
+        let mut server = self.require_server(server_id)?;
+        if req.activate_immediately {
+            if self.running.read().await.contains_key(server_id) {
+                return Err(DomainError::Conflict(
+                    "Stop the server before switching to a newly created world".into(),
+                ));
+            }
+            let _ = self
+                .create_backup(
+                    server_id,
+                    BackupTrigger::PreWorldSwitch,
+                    Some(format!("Pre-world-switch backup before `{}`", req.name)),
+                )
+                .await;
+        }
+        let info = world_service::create_world(&mut server, &req)?;
+        server.updated_at = Utc::now();
+        self.repo.upsert_server(&server)?;
+        Ok(info)
+    }
+
+    pub async fn switch_world(
+        &self,
+        server_id: &str,
+        world_name: &str,
+        backup_before_switch: bool,
+    ) -> DomainResult<ServerInstance> {
+        if self.running.read().await.contains_key(server_id) {
+            return Err(DomainError::Conflict(
+                "Stop the server before switching the active world".into(),
+            ));
+        }
+        let safe_world = sanitize_slug(world_name)?;
+        if backup_before_switch {
+            let _ = self
+                .create_backup(
+                    server_id,
+                    BackupTrigger::PreWorldSwitch,
+                    Some(format!("Auto backup before switching to `{safe_world}`")),
+                )
+                .await;
+        }
+        let mut server = self.require_server(server_id)?;
+        server.active_world = safe_world;
+        server.updated_at = Utc::now();
+        let cores = self.get_host_telemetry().cpu_cores;
+        sync_all_server_configs(&server, cores)?;
+        self.repo.upsert_server(&server)?;
+        Ok(server)
+    }
+
+    pub async fn import_world(
+        &self,
+        server_id: &str,
+        source_path: &Path,
+        target_name: &str,
+    ) -> DomainResult<String> {
+        let server = self.require_server(server_id)?;
+        let src = source_path.to_path_buf();
+        let tname = target_name.to_string();
+        tokio::task::spawn_blocking(move || world_service::import_world(&server, &src, &tname))
+            .await
+            .map_err(|e| DomainError::Internal(format!("Import join error: {e}")))?
+    }
+
+    pub async fn export_world(
+        &self,
+        server_id: &str,
+        world_name: &str,
+        dest_zip: &Path,
+    ) -> DomainResult<u64> {
+        let server = self.require_server(server_id)?;
+        let wname = world_name.to_string();
+        let dest = dest_zip.to_path_buf();
+        tokio::task::spawn_blocking(move || world_service::export_world(&server, &wname, &dest))
+            .await
+            .map_err(|e| DomainError::Internal(format!("Export join error: {e}")))?
+    }
+
+    pub async fn reset_world_dimension(
+        &self,
+        server_id: &str,
+        world_name: &str,
+        dimension: DimensionKind,
+    ) -> DomainResult<()> {
+        if self.running.read().await.contains_key(server_id) {
+            return Err(DomainError::Conflict(
+                "Stop the server before resetting Nether or End dimensions".into(),
+            ));
+        }
+        let server = self.require_server(server_id)?;
+        world_service::reset_dimension(&server, world_name, dimension)
+    }
+
+    // =========================================================================
+    // Backups & Google Drive Cloud Sync
+    // =========================================================================
+
+    pub fn list_backups(&self, server_id: &str) -> DomainResult<Vec<BackupRecord>> {
+        self.repo.list_backups(server_id)
+    }
+
+    pub async fn create_backup(
+        &self,
+        server_id: &str,
+        trigger: BackupTrigger,
+        notes: Option<String>,
+    ) -> DomainResult<BackupRecord> {
+        let server = self.require_server(server_id)?;
+        let handle = self.running.read().await.get(server_id).cloned();
+        let rec = perform_backup(
+            &self.app_data_dir,
+            Arc::clone(&self.repo) as Arc<dyn BackupRepository>,
+            Arc::clone(&self.secrets) as Arc<dyn SecretStore>,
+            self.http.clone(),
+            Arc::clone(&self.events),
+            &server,
+            handle,
+            trigger,
+            notes,
+        )
+        .await?;
+        self.last_backup_at
+            .lock()
+            .await
+            .insert(server_id.to_string(), Instant::now());
+        Ok(rec)
+    }
+
+    pub async fn restore_backup(&self, server_id: &str, backup_id: &str) -> DomainResult<()> {
+        let server = self.require_server(server_id)?;
+        let record = self
+            .repo
+            .get_backup(backup_id)?
+            .ok_or_else(|| DomainError::NotFound(format!("Backup {backup_id} not found")))?;
+
+        if self.running.read().await.contains_key(server_id) {
+            self.stop_server(server_id).await?;
+        }
+
+        // Mandatory pre-restore safety snapshot
+        let _ = self
+            .create_backup(
+                server_id,
+                BackupTrigger::PreRestoreSafety,
+                Some(format!("Safety snapshot before restoring {}", record.filename)),
+            )
+            .await;
+
+        restore_archive_into_server(
+            PathBuf::from(&record.file_path),
+            PathBuf::from(&server.server_dir),
+            record.world_name,
+        )
+        .await
+    }
+
+    pub fn delete_backup(&self, backup_id: &str) -> DomainResult<()> {
+        if let Some(rec) = self.repo.get_backup(backup_id)? {
+            let p = Path::new(&rec.file_path);
+            if p.exists() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        self.repo.delete_backup(backup_id)
+    }
+
+    pub fn get_gdrive_config(&self) -> DomainResult<GoogleDriveConfig> {
+        self.repo.get_gdrive_config()
+    }
+
+    pub fn save_gdrive_config(&self, cfg: GoogleDriveConfig) -> DomainResult<GoogleDriveConfig> {
+        self.repo.save_gdrive_config(&cfg)?;
+        Ok(cfg)
+    }
+
+    /// Initiates Google Drive OAuth 2.0 + PKCE flow, returns the auth URL for the UI/OS browser,
+    /// and completes token exchange asynchronously on localhost loopback redirect.
+    pub async fn connect_gdrive(
+        self: &Arc<Self>,
+        client_id: String,
+    ) -> DomainResult<String> {
+        let (session, listener) = begin_pkce_oauth_flow(&client_id).await?;
+        let auth_url = session.auth_url.clone();
+
+        let svc = Arc::clone(self);
+        let cid = client_id.trim().to_string();
+        tokio::spawn(async move {
+            match complete_pkce_oauth_flow(
+                &svc.http,
+                svc.secrets.as_ref(),
+                &cid,
+                &session,
+                listener,
+            )
+            .await
+            {
+                Ok(email) => {
+                    let mut cfg = svc.repo.get_gdrive_config().unwrap_or_default();
+                    cfg.connected = true;
+                    cfg.client_id = cid;
+                    cfg.account_email = email;
+                    let _ = svc.repo.save_gdrive_config(&cfg);
+                }
+                Err(e) => {
+                    tracing::error!("Google Drive OAuth failed: {e}");
+                }
+            }
+        });
+
+        Ok(auth_url)
+    }
+
+    pub fn disconnect_gdrive(&self) -> DomainResult<GoogleDriveConfig> {
+        clear_gdrive_tokens(self.secrets.as_ref())?;
+        let mut cfg = self.repo.get_gdrive_config()?;
+        cfg.connected = false;
+        cfg.account_email = None;
+        cfg.root_folder_id = None;
+        self.repo.save_gdrive_config(&cfg)?;
+        Ok(cfg)
+    }
+
+    pub async fn sync_backup_to_gdrive(&self, server_id: &str, backup_id: &str) -> DomainResult<String> {
+        let server = self.require_server(server_id)?;
+        let record = self
+            .repo
+            .get_backup(backup_id)?
+            .ok_or_else(|| DomainError::NotFound(format!("Backup {backup_id} not found")))?;
+        upload_backup_record_to_gdrive(
+            &self.http,
+            self.repo.as_ref(),
+            self.secrets.as_ref(),
+            &self.events,
+            &server,
+            &record,
+        )
+        .await
+    }
+
+    pub async fn list_gdrive_backups(&self, server_id: &str) -> DomainResult<Vec<CloudBackupItem>> {
+        let server = self.require_server(server_id)?;
+        let cfg = self.repo.get_gdrive_config()?;
+        if !cfg.connected {
+            return Ok(Vec::new());
+        }
+        let token = get_valid_access_token(&self.http, self.secrets.as_ref()).await?;
+        let root_id = match cfg.root_folder_id {
+            Some(id) if !id.is_empty() => id,
+            _ => ensure_drive_folder(&self.http, &token, &cfg.root_folder_name, None).await?,
+        };
+        let server_folder_id =
+            ensure_drive_folder(&self.http, &token, &server.name, Some(&root_id)).await?;
+        list_remote_backups(&self.http, &token, &server_folder_id, &server.name).await
+    }
+
+    pub async fn download_and_restore_from_gdrive(
+        &self,
+        server_id: &str,
+        file_id: &str,
+        filename: &str,
+    ) -> DomainResult<()> {
+        let server = self.require_server(server_id)?;
+        let safe_name = sanitize_filename(filename)?;
+        let token = get_valid_access_token(&self.http, self.secrets.as_ref()).await?;
+        let local_dest = backups_dir_for(&self.app_data_dir, &server.slug).join(&safe_name);
+
+        download_remote_backup(&self.http, &token, file_id, &local_dest, |_, _| {}).await?;
+
+        if self.running.read().await.contains_key(server_id) {
+            self.stop_server(server_id).await?;
+        }
+
+        let _ = self
+            .create_backup(
+                server_id,
+                BackupTrigger::PreRestoreSafety,
+                Some(format!("Safety snapshot before Google Drive restore of {safe_name}")),
+            )
+            .await;
+
+        restore_archive_into_server(
+            local_dest,
+            PathBuf::from(&server.server_dir),
+            server.active_world,
+        )
+        .await
+    }
+
+    // =========================================================================
+    // Safe Raw Config File Reader/Writer
+    // =========================================================================
+
+    pub fn list_editable_config_files(&self, server_id: &str) -> DomainResult<Vec<String>> {
+        let server = self.require_server(server_id)?;
+        let dir = Path::new(&server.server_dir);
+        let candidates = [
+            "server.properties",
+            "plugins/Geyser-Spigot/config.yml",
+            "config/Geyser-Fabric/config.yml",
+            "plugins/floodgate/config.yml",
+            "config/floodgate/config.yml",
+            "config/paper-global.yml",
+            "config/paper-world-defaults.yml",
+            "bukkit.yml",
+            "spigot.yml",
+            "purpur.yml",
+        ];
+        let mut found = Vec::new();
+        for c in candidates {
+            if dir.join(c).exists() {
+                found.push(c.to_string());
+            }
+        }
+        Ok(found)
+    }
+
+    pub fn read_config_file(&self, server_id: &str, relative_path: &str) -> DomainResult<String> {
+        let server = self.require_server(server_id)?;
+        let full = ensure_contained_path(Path::new(&server.server_dir), Path::new(relative_path))?;
+        if !full.exists() {
+            return Err(DomainError::NotFound(format!(
+                "Config file `{relative_path}` not found"
+            )));
+        }
+        Ok(std::fs::read_to_string(full)?)
+    }
+
+    pub fn write_config_file(
+        &self,
+        server_id: &str,
+        relative_path: &str,
+        content: &str,
+    ) -> DomainResult<()> {
+        let server = self.require_server(server_id)?;
+        let full = ensure_contained_path(Path::new(&server.server_dir), Path::new(relative_path))?;
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(full, content)?;
+        Ok(())
+    }
+
+    fn require_server(&self, server_id: &str) -> DomainResult<ServerInstance> {
+        self.repo
+            .get_server(server_id)?
+            .ok_or_else(|| DomainError::NotFound(format!("Server `{server_id}` not found")))
+    }
+
+    pub async fn get_server_metrics(&self, server_id: &str) -> Option<ServerMetrics> {
+        let handle = self.running.read().await.get(server_id).cloned()?;
+        let (cpu, ram) = self.hardware.sample_process(handle.pid);
+        Some(handle.snapshot_metrics(cpu, ram).await)
+    }
+}
+
+fn build_idle_tunnel_status(server: &ServerInstance) -> TunnelStatus {
+    match server.network.mode {
+        NetworkMode::PlayitTunnel => TunnelStatus {
+            server_id: server.id.clone(),
+            mode: NetworkMode::PlayitTunnel,
+            active: false,
+            claim_url: None,
+            java_endpoint: server.network.playit_java_address.clone(),
+            bedrock_host: server.network.playit_bedrock_address.clone(),
+            bedrock_port: server.network.playit_bedrock_port,
+            latency_ms: None,
+            public_ip: None,
+            upnp_mapped: false,
+            message: "Playit.gg tunnel idle (starts automatically with server)".into(),
+        },
+        NetworkMode::DirectUpnp => TunnelStatus {
+            server_id: server.id.clone(),
+            mode: NetworkMode::DirectUpnp,
+            active: false,
+            claim_url: None,
+            java_endpoint: Some(format!("localhost:{}", server.network.java_port)),
+            bedrock_host: Some("localhost".into()),
+            bedrock_port: Some(server.network.bedrock_port),
+            latency_ms: None,
+            public_ip: None,
+            upnp_mapped: false,
+            message: "Direct / Auto-UPnP ready".into(),
+        },
+        NetworkMode::CustomRelay => {
+            let host = server
+                .network
+                .custom_relay_host
+                .clone()
+                .unwrap_or_else(|| "your-relay.example.com".into());
+            TunnelStatus {
+                server_id: server.id.clone(),
+                mode: NetworkMode::CustomRelay,
+                active: false,
+                claim_url: None,
+                java_endpoint: Some(format!(
+                    "{host}:{}",
+                    server
+                        .network
+                        .custom_relay_java_port
+                        .unwrap_or(server.network.java_port)
+                )),
+                bedrock_host: Some(host),
+                bedrock_port: Some(
+                    server
+                        .network
+                        .custom_relay_bedrock_port
+                        .unwrap_or(server.network.bedrock_port),
+                ),
+                latency_ms: None,
+                public_ip: None,
+                upnp_mapped: false,
+                message: "Custom Relay configured".into(),
+            }
+        }
+    }
+}
+
+fn copy_server_tree(src: &Path, dst: &Path) -> DomainResult<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in walkdir::WalkDir::new(src).into_iter().filter_map(Result::ok) {
+        let p = entry.path();
+        if p.file_name().and_then(|n| n.to_str()) == Some("session.lock") {
+            continue;
+        }
+        let Ok(rel) = p.strip_prefix(src) else {
+            continue;
+        };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let target = dst.join(rel);
+        if p.is_dir() {
+            std::fs::create_dir_all(&target)?;
+        } else if p.is_file() {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(p, &target)?;
+        }
+    }
+    Ok(())
+}

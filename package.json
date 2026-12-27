@@ -1,0 +1,45 @@
+{
+  "name": "aethercore",
+  "private": true,
+  "version": "1.0.0",
+  "description": "AetherCore — Cross-Platform 24/7 Minecraft Universal Server Studio",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "tauri": "tauri",
+    "install:linux": "bash scripts/install-desktop.sh",
+    "uninstall:linux": "bash scripts/install-desktop.sh --uninstall",
+    "install:windows": "powershell -ExecutionPolicy Bypass -File scripts/install-desktop.ps1",
+    "uninstall:windows": "powershell -ExecutionPolicy Bypass -File scripts/install-desktop.ps1 -Uninstall"
+  },
+  "dependencies": {
+    "@tanstack/react-virtual": "^3.13.6",
+    "@tauri-apps/api": "^2.5.0",
+    "@tauri-apps/plugin-dialog": "^2.2.1",
+    "@tauri-apps/plugin-opener": "^2.2.6",
+    "framer-motion": "^12.7.4",
+    "lucide-react": "^0.503.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "zustand": "^5.0.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.4",
+    "@tauri-apps/cli": "^2.5.0",
+    "@testing-library/jest-dom": "^6.6.3",
+    "@testing-library/react": "^16.3.0",
+    "@types/node": "^22.14.0",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@vitejs/plugin-react": "^4.4.1",
+    "jsdom": "^26.1.0",
+    "tailwindcss": "^4.1.4",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.2",
+    "vitest": "^3.1.2"
+  }
+}

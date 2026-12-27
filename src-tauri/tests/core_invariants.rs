@@ -1,0 +1,366 @@
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use chrono::{Duration as ChronoDuration, Utc};
+use tempfile::tempdir;
+use zip::write::SimpleFileOptions;
+use zip::ZipWriter;
+
+use aethercore_lib::application::backup_service::{run_hot_backup_protocol, HotBackupConsole};
+use aethercore_lib::application::staging_service::{
+    apply_all_staged_operations, queue_or_apply_file_install, queue_or_apply_remove,
+    queue_or_apply_toggle,
+};
+use aethercore_lib::domain::backup::{BackupFormat, BackupRecord, BackupTrigger};
+use aethercore_lib::domain::error::{DomainError, DomainResult};
+use aethercore_lib::domain::ports::{ServerRepository, StagingRepository};
+use aethercore_lib::domain::security::{
+    sanitize_console_command, sanitize_relative_path, sanitize_slug, validate_port,
+};
+use aethercore_lib::domain::server::{
+    CrossPlayConfig, JvmPreset, PerformanceConfig, ServerEngine, ServerInstance,
+};
+use aethercore_lib::domain::telemetry::ClientPlatform;
+use aethercore_lib::infrastructure::backup::archiver::{
+    create_backup_archive, extract_archive_safely,
+};
+use aethercore_lib::infrastructure::backup::retention::select_backups_to_prune;
+use aethercore_lib::infrastructure::crossplay::config_patcher::{
+    patch_floodgate_yaml, patch_geyser_yaml, patch_paper_global_yaml, patch_properties_content,
+};
+use aethercore_lib::infrastructure::process::jvm_flags::build_jvm_flags;
+use aethercore_lib::infrastructure::storage::sqlite_repo::SqliteRepository;
+use aethercore_lib::infrastructure::telemetry::log_parser::{parse_log_signal, ParsedLogSignal};
+
+struct MockHotConsole {
+    commands: Mutex<Vec<String>>,
+    waited_flush: Mutex<bool>,
+}
+
+impl MockHotConsole {
+    fn new() -> Self {
+        Self {
+            commands: Mutex::new(Vec::new()),
+            waited_flush: Mutex::new(false),
+        }
+    }
+
+    fn recorded(&self) -> Vec<String> {
+        self.commands.lock().unwrap().clone()
+    }
+}
+
+impl HotBackupConsole for MockHotConsole {
+    fn send_blocking_command(&self, cmd: &str) -> DomainResult<()> {
+        self.commands.lock().unwrap().push(cmd.to_string());
+        Ok(())
+    }
+
+    fn wait_save_flush_blocking(&self, _timeout: Duration) -> bool {
+        *self.waited_flush.lock().unwrap() = true;
+        true
+    }
+}
+
+fn make_test_server(server_dir: &std::path::Path) -> ServerInstance {
+    let now = Utc::now();
+    ServerInstance {
+        id: "srv-test-1".to_string(),
+        name: "Test Universal".to_string(),
+        slug: "test-universal".to_string(),
+        engine: ServerEngine::Paper,
+        minecraft_version: "1.21.4".to_string(),
+        engine_build: Some("paper-1.21.4-100".to_string()),
+        server_dir: server_dir.to_string_lossy().into_owned(),
+        jar_filename: "server.jar".to_string(),
+        active_world: "world".to_string(),
+        java_path: None,
+        motd: "Test MOTD".to_string(),
+        max_players: 20,
+        difficulty: "normal".to_string(),
+        gamemode: "survival".to_string(),
+        whitelist_enabled: false,
+        crossplay: CrossPlayConfig::default(),
+        performance: PerformanceConfig::default(),
+        network: Default::default(),
+        reliability: Default::default(),
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+#[test]
+fn geyser_and_floodgate_yaml_patcher_syncs_ports_and_auth() {
+    let mut cfg = CrossPlayConfig {
+        bedrock_port: 25579,
+        floodgate_prefix: ".".to_string(),
+        geyser_remote_mode: "auto".to_string(),
+        ..Default::default()
+    };
+
+    let geyser_yaml = patch_geyser_yaml("bedrock:\n  compression-level: 6\n", &cfg, 25565, true)
+        .expect("patch geyser auto mode");
+    let parsed: serde_yaml::Value = serde_yaml::from_str(&geyser_yaml).unwrap();
+
+    assert_eq!(parsed["bedrock"]["port"].as_u64(), Some(25579));
+    assert_eq!(parsed["bedrock"]["compression-level"].as_u64(), Some(6));
+    assert_eq!(parsed["remote"]["address"].as_str(), Some("auto"));
+    assert_eq!(parsed["remote"]["port"].as_str(), Some("auto"));
+    assert_eq!(parsed["remote"]["auth-type"].as_str(), Some("floodgate"));
+
+    // Explicit local-port mode
+    cfg.geyser_remote_mode = "local-port".to_string();
+    let explicit_yaml = patch_geyser_yaml("", &cfg, 25569, true).expect("patch explicit");
+    let parsed_explicit: serde_yaml::Value = serde_yaml::from_str(&explicit_yaml).unwrap();
+    assert_eq!(
+        parsed_explicit["remote"]["address"].as_str(),
+        Some("127.0.0.1")
+    );
+    assert_eq!(parsed_explicit["remote"]["port"].as_u64(), Some(25569));
+
+    // Floodgate config
+    cfg.floodgate_prefix = "BE_".to_string();
+    let fg_yaml = patch_floodgate_yaml("", &cfg).expect("patch floodgate");
+    let parsed_fg: serde_yaml::Value = serde_yaml::from_str(&fg_yaml).unwrap();
+    assert_eq!(parsed_fg["username-prefix"].as_str(), Some("BE_"));
+    assert_eq!(parsed_fg["replace-spaces"].as_bool(), Some(true));
+}
+
+#[test]
+fn properties_and_paper_chunk_patcher_preserve_comments_and_scale_threads() {
+    let original = "# Header Comment\nserver-port=25565\ncustom-key=keep-me\n";
+    let mut updates = BTreeMap::new();
+    updates.insert("server-port".into(), "25570".into());
+    updates.insert("enforce-secure-profile".into(), "false".into());
+    updates.insert("view-distance".into(), "14".into());
+    updates.insert("simulation-distance".into(), "7".into());
+
+    let patched = patch_properties_content(original, &updates);
+    assert!(patched.contains("# Header Comment"));
+    assert!(patched.contains("custom-key=keep-me"));
+    assert!(patched.contains("server-port=25570"));
+    assert!(patched.contains("enforce-secure-profile=false"));
+
+    let perf = PerformanceConfig::default();
+    let paper_yaml = patch_paper_global_yaml("", &perf, 12).expect("patch paper global");
+    let parsed: serde_yaml::Value = serde_yaml::from_str(&paper_yaml).unwrap();
+    assert_eq!(parsed["chunk-system"]["worker-threads"].as_u64(), Some(6));
+    assert_eq!(parsed["chunk-system"]["io-threads"].as_u64(), Some(3));
+}
+
+#[test]
+fn hot_backup_protocol_guarantees_save_on_on_success_and_error() {
+    // 1. Success path
+    let ok_console = MockHotConsole::new();
+    let res = run_hot_backup_protocol(&ok_console, Duration::from_secs(1), || Ok(42usize));
+    assert_eq!(res.unwrap(), 42);
+    assert!(*ok_console.waited_flush.lock().unwrap());
+    assert_eq!(
+        ok_console.recorded(),
+        vec!["save-off", "save-all flush", "save-on"]
+    );
+
+    // 2. Error path — SaveOnGuard MUST still emit save-on!
+    let fail_console = MockHotConsole::new();
+    let err_res: DomainResult<()> =
+        run_hot_backup_protocol(&fail_console, Duration::from_secs(1), || {
+            Err(DomainError::Backup("simulated disk full".into()))
+        });
+    assert!(err_res.is_err());
+    assert_eq!(
+        fail_console.recorded(),
+        vec!["save-off", "save-all flush", "save-on"]
+    );
+}
+
+#[test]
+fn staging_queue_defers_while_running_and_applies_atomically_on_restart() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("test.db");
+    let repo = SqliteRepository::open(&db_path).unwrap();
+
+    let srv_dir = dir.path().join("srv");
+    let plugins_dir = srv_dir.join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+
+    // Existing live plugins
+    std::fs::write(plugins_dir.join("Existing.jar"), b"live-jar-bytes").unwrap();
+    std::fs::write(plugins_dir.join("OldPlugin.jar"), b"old-jar-bytes").unwrap();
+
+    let server = make_test_server(&srv_dir);
+    repo.upsert_server(&server).unwrap();
+
+    // New jar downloaded to temp
+    let new_jar = dir.path().join("NewMod.jar");
+    std::fs::write(&new_jar, b"new-mod-payload").unwrap();
+
+    // Queue 3 operations while server is running
+    let staged1 = queue_or_apply_file_install(
+        &repo,
+        &server,
+        true,
+        &new_jar,
+        "NewMod.jar",
+        "Install NewMod".into(),
+    )
+    .unwrap();
+    let staged2 = queue_or_apply_toggle(&repo, &server, true, "Existing.jar").unwrap();
+    let staged3 = queue_or_apply_remove(&repo, &server, true, "OldPlugin.jar").unwrap();
+
+    assert!(staged1 && staged2 && staged3);
+    // Live plugins directory MUST remain untouched while server is running!
+    assert!(!plugins_dir.join("NewMod.jar").exists());
+    assert!(plugins_dir.join("Existing.jar").exists());
+    assert!(plugins_dir.join("OldPlugin.jar").exists());
+    assert_eq!(repo.list_staged(&server.id).unwrap().len(), 3);
+
+    // Apply atomically during Safe Restart
+    let applied = apply_all_staged_operations(&repo, &server).unwrap();
+    assert_eq!(applied, 3);
+    assert_eq!(repo.list_staged(&server.id).unwrap().len(), 0);
+    assert!(plugins_dir.join("NewMod.jar").exists());
+    assert!(!plugins_dir.join("Existing.jar").exists());
+    assert!(plugins_dir.join("Existing.jar.disabled").exists());
+    assert!(!plugins_dir.join("OldPlugin.jar").exists());
+}
+
+#[test]
+fn path_traversal_and_zip_slip_attacks_are_blocked() {
+    assert!(sanitize_relative_path("../../etc/passwd").is_err());
+    assert!(sanitize_relative_path("/etc/shadow").is_err());
+    assert!(sanitize_relative_path(r"world\..\..\evil.jar").is_err());
+    assert!(sanitize_relative_path("C:evil.txt").is_err());
+    assert!(sanitize_relative_path("bad\0name").is_err());
+    assert!(sanitize_relative_path("world/region/r.0.0.mca").is_ok());
+
+    assert!(sanitize_console_command("say hi\nstop").is_err());
+    assert!(validate_port(80, "Java").is_err());
+    assert!(validate_port(25565, "Java").is_ok());
+    assert_eq!(sanitize_slug("My Epic Server! #1").unwrap(), "my-epic-server-1");
+
+    // Construct a real malicious Zip Slip archive
+    let dir = tempdir().unwrap();
+    let bad_zip_path = dir.path().join("malicious.zip");
+    {
+        let file = std::fs::File::create(&bad_zip_path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        zip.start_file("../escaped.txt", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"pwned").unwrap();
+        zip.finish().unwrap();
+    }
+
+    let extract_target = dir.path().join("safe_dest");
+    let res = extract_archive_safely(&bad_zip_path, &extract_target);
+    assert!(res.is_err());
+    assert!(!dir.path().join("escaped.txt").exists());
+}
+
+#[test]
+fn zstd_backup_archiver_skips_session_lock_and_restores_cleanly() {
+    let dir = tempdir().unwrap();
+    let srv = dir.path().join("server");
+    let world = srv.join("world");
+    std::fs::create_dir_all(&world).unwrap();
+    std::fs::write(world.join("level.dat"), b"world-data-v1").unwrap();
+    std::fs::write(world.join("session.lock"), b"locked").unwrap();
+    std::fs::write(srv.join("server.properties"), b"motd=Hello\n").unwrap();
+
+    let archive = dir.path().join("backup.tar.zst");
+    let artifact = create_backup_archive(&srv, "world", &archive, BackupFormat::TarZst).unwrap();
+    assert!(artifact.size_bytes > 0);
+    assert_eq!(artifact.sha256.len(), 64);
+
+    let restore_dir = dir.path().join("restored");
+    extract_archive_safely(&archive, &restore_dir).unwrap();
+    assert_eq!(
+        std::fs::read(restore_dir.join("world/level.dat")).unwrap(),
+        b"world-data-v1"
+    );
+    assert!(!restore_dir.join("world/session.lock").exists());
+    assert!(restore_dir.join("server.properties").exists());
+}
+
+#[test]
+fn retention_pruner_enforces_max_count_and_max_size_preserving_newest() {
+    let now = Utc::now();
+    let mk = |id: &str, mins_ago: i64, mb: u64| BackupRecord {
+        id: id.to_string(),
+        server_id: "s1".to_string(),
+        filename: format!("{id}.tar.zst"),
+        file_path: format!("/tmp/{id}.tar.zst"),
+        format: BackupFormat::TarZst,
+        trigger: BackupTrigger::Scheduled,
+        size_bytes: mb * 1024 * 1024,
+        sha256: "abc".into(),
+        world_name: "world".into(),
+        created_at: now - ChronoDuration::minutes(mins_ago),
+        gdrive_file_id: None,
+        gdrive_synced_at: None,
+        notes: None,
+    };
+
+    let records = vec![
+        mk("b1-newest", 1, 500),
+        mk("b2", 10, 500),
+        mk("b3", 20, 500),
+        mk("b4-oldest", 30, 500),
+    ];
+
+    // Max 2 backups -> prune b3, b4
+    let pruned_count = select_backups_to_prune(&records, 2, 10 * 1024 * 1024 * 1024);
+    assert_eq!(pruned_count.len(), 2);
+    assert_eq!(pruned_count[0].id, "b3");
+    assert_eq!(pruned_count[1].id, "b4-oldest");
+
+    // Max 600 MB total -> keeps b1-newest (500 MB), prunes b2/b3/b4
+    let pruned_size = select_backups_to_prune(&records, 10, 600 * 1024 * 1024);
+    assert_eq!(pruned_size.len(), 3);
+    assert!(pruned_size.iter().all(|b| b.id != "b1-newest"));
+}
+
+#[test]
+fn log_parser_and_jvm_flags_behave_accurately() {
+    assert_eq!(
+        parse_log_signal(
+            "[12:00:01 INFO]: Done (4.213s)! For help, type \"help\"",
+            ".",
+            3000
+        ),
+        Some(ParsedLogSignal::ServerReady)
+    );
+    assert_eq!(
+        parse_log_signal("[12:00:02 INFO]: .BedrockSteve joined the game", ".", 3000),
+        Some(ParsedLogSignal::PlayerJoined {
+            username: ".BedrockSteve".into(),
+            platform: ClientPlatform::Bedrock,
+        })
+    );
+    assert_eq!(
+        parse_log_signal("[12:00:03 INFO]: HorizonPlayer joined the game", ".", 3000),
+        Some(ParsedLogSignal::PlayerJoined {
+            username: "HorizonPlayer".into(),
+            platform: ClientPlatform::JavaOrCustom,
+        })
+    );
+    assert_eq!(
+        parse_log_signal("[12:00:04 INFO]: Saved the game", ".", 3000),
+        Some(ParsedLogSignal::SaveCompleted)
+    );
+
+    let perf = PerformanceConfig {
+        min_ram_mb: 2048,
+        max_ram_mb: 16384,
+        jvm_preset: JvmPreset::LowLatencyZgc,
+        ..Default::default()
+    };
+    let flags_j21 = build_jvm_flags(&perf, 21, 8192).unwrap();
+    assert!(flags_j21.contains(&"-Xmx8192M".to_string())); // Clamped to safe host cap
+    assert!(flags_j21.contains(&"-XX:+UseZGC".to_string()));
+    assert!(flags_j21.contains(&"-XX:+ZGenerational".to_string()));
+
+    let flags_j17 = build_jvm_flags(&perf, 17, 8192).unwrap();
+    assert!(flags_j17.contains(&"-XX:+UseG1GC".to_string())); // Safe fallback
+}
