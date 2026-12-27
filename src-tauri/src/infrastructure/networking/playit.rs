@@ -100,10 +100,8 @@ fn select_playit_asset_name() -> DomainResult<&'static str> {
         Ok("playit-linux-aarch64")
     } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         Ok("playit-windows-x86_64-signed.exe")
-    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        Ok("playit-darwin-aarch64")
-    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        Ok("playit-darwin-amd64")
+    } else if cfg!(target_os = "macos") {
+        Ok("playit-macos-universal.tar.gz")
     } else {
         Err(DomainError::Network(
             "Unsupported OS/arch for automatic Playit.gg download".into(),

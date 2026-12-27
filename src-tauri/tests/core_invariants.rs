@@ -364,3 +364,42 @@ fn log_parser_and_jvm_flags_behave_accurately() {
     let flags_j17 = build_jvm_flags(&perf, 17, 8192).unwrap();
     assert!(flags_j17.contains(&"-XX:+UseG1GC".to_string())); // Safe fallback
 }
+
+#[test]
+fn paper_fill_v3_parser_and_version_sorting_handle_classic_and_year_versions() {
+    use aethercore_lib::infrastructure::providers::engines::{
+        parse_paper_fill_v3_build, parse_paper_fill_v3_versions,
+    };
+
+    let project_json = r#"{
+        "project": {"id": "paper", "name": "Paper"},
+        "versions": {
+            "1.20": ["1.20.4", "1.20.6"],
+            "1.21": ["1.21.4", "1.21.11"],
+            "26.4": ["26.4-rc-1", "26.4", "26.4.1"],
+            "1.8": ["1.8.8"]
+        }
+    }"#;
+
+    let versions = parse_paper_fill_v3_versions(project_json).unwrap();
+    assert_eq!(
+        versions,
+        vec!["26.4.1", "26.4", "1.21.11", "1.21.4", "1.20.6", "1.20.4", "1.8.8"]
+    );
+
+    let build_json = r#"{
+        "id": 232,
+        "downloads": {
+            "server:default": {
+                "name": "paper-1.21.4-232.jar",
+                "url": "https://fill-data.papermc.io/v1/objects/abc123/paper-1.21.4-232.jar",
+                "checksums": { "sha256": "abc123" }
+            }
+        }
+    }"#;
+
+    let artifact = parse_paper_fill_v3_build("paper", "1.21.4", build_json).unwrap();
+    assert_eq!(artifact.build_label, "paper-1.21.4-232");
+    assert_eq!(artifact.sha256.as_deref(), Some("abc123"));
+    assert!(artifact.download_url.starts_with("https://fill-data.papermc.io/"));
+}

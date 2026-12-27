@@ -3,6 +3,7 @@ import {
   Coffee,
   Copy,
   Flame,
+  HelpCircle,
   Moon,
   Plus,
   Trash2,
@@ -17,6 +18,7 @@ export function ServerSidebar() {
   const selectedId = useStudioStore((s) => s.selectedServerId);
   const setSelected = useStudioStore((s) => s.setSelectedServerId);
   const setWizardOpen = useStudioStore((s) => s.setWizardOpen);
+  const setTourOpen = useStudioStore((s) => s.setTourOpen);
   const host = useStudioStore((s) => s.hostTelemetry);
   const javaRuntimes = useStudioStore((s) => s.javaRuntimes);
   const activeDownload = useStudioStore((s) => s.activeDownload);
@@ -70,19 +72,21 @@ export function ServerSidebar() {
               AetherCore
             </div>
             <div className="text-[10px] text-[#6B7280] font-mono mt-0.5">
-              STUDIO v1.0
+              STUDIO v1.0.2
             </div>
           </div>
         </div>
-        <Button
-          variant="primary"
-          size="xs"
-          icon={<Plus className="h-3.5 w-3.5" />}
-          onClick={() => setWizardOpen(true)}
-          title="Create New Server"
-        >
-          New
-        </Button>
+        <div data-tour="sidebar-new">
+          <Button
+            variant="primary"
+            size="xs"
+            icon={<Plus className="h-3.5 w-3.5" />}
+            onClick={() => setWizardOpen(true)}
+            title="Create New Server"
+          >
+            New
+          </Button>
+        </div>
       </div>
 
       {/* Server list */}
@@ -192,18 +196,32 @@ export function ServerSidebar() {
       )}
 
       {/* Host Telemetry & Runtime Footer */}
-      <div className="p-3 border-t border-white/[0.07] bg-[#0C0D10]/70 space-y-2">
+      <div
+        data-tour="sidebar-telemetry"
+        className="p-3 border-t border-white/[0.07] bg-[#0C0D10]/70 space-y-2"
+      >
         <div className="flex items-center justify-between text-[11px]">
           <span className="text-[#9CA3AF] flex items-center gap-1.5">
             <Coffee className="h-3.5 w-3.5 text-[#6B7280]" />
             {bestJava ? `Java ${bestJava.majorVersion}` : 'Java Auto'}
           </span>
-          {host?.antiSleepActive && (
-            <span className="inline-flex items-center gap-1 text-[10.5px] text-emerald-400">
-              <Moon className="h-3 w-3" />
-              Awake
-            </span>
-          )}
+          <div className="flex items-center gap-2">
+            {host?.antiSleepActive && (
+              <span className="inline-flex items-center gap-1 text-[10.5px] text-emerald-400">
+                <Moon className="h-3 w-3" />
+                Awake
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => setTourOpen(true)}
+              className="inline-flex items-center gap-1 text-[10.5px] text-[#9CA3AF] hover:text-[#F3F4F6] transition-colors cursor-pointer"
+              title="Buka ulang panduan lengkap AetherCore"
+            >
+              <HelpCircle className="h-3 w-3" />
+              Tour
+            </button>
+          </div>
         </div>
 
         {host && (

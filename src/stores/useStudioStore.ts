@@ -32,6 +32,7 @@ interface StudioState {
   selectedServerId: string | null;
   activeTab: WorkspaceTab;
   wizardOpen: boolean;
+  tourOpen: boolean;
   loadingServers: boolean;
 
   hostTelemetry: HostTelemetry | null;
@@ -47,6 +48,8 @@ interface StudioState {
   setSelectedServerId: (id: string | null) => void;
   setActiveTab: (tab: WorkspaceTab) => void;
   setWizardOpen: (open: boolean) => void;
+  setTourOpen: (open: boolean) => void;
+  completeTour: () => void;
 
   refreshServers: () => Promise<void>;
   refreshSystemInfo: () => Promise<void>;
@@ -68,12 +71,22 @@ interface StudioState {
 }
 
 const MAX_UI_LOG_LINES = 2500;
+const TOUR_STORAGE_KEY = 'aethercore_onboarding_done_v1';
+
+function shouldOpenFirstRunTour(): boolean {
+  try {
+    return typeof window !== 'undefined' && window.localStorage.getItem(TOUR_STORAGE_KEY) !== 'true';
+  } catch {
+    return false;
+  }
+}
 
 export const useStudioStore = create<StudioState>((set, get) => ({
   servers: [],
   selectedServerId: null,
   activeTab: 'overview',
   wizardOpen: false,
+  tourOpen: shouldOpenFirstRunTour(),
   loadingServers: false,
 
   hostTelemetry: null,
@@ -95,6 +108,17 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   setActiveTab: (tab) => set({ activeTab: tab }),
   setWizardOpen: (open) => set({ wizardOpen: open }),
+  setTourOpen: (open) => set({ tourOpen: open }),
+  completeTour: () => {
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem(TOUR_STORAGE_KEY, 'true');
+      }
+    } catch {
+      // ignore storage errors
+    }
+    set({ tourOpen: false });
+  },
 
   refreshServers: async () => {
     if (!isTauriRuntime()) return;

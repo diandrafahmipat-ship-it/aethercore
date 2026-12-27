@@ -1,4 +1,5 @@
-import { Cpu, Globe, Plus, ShieldCheck } from 'lucide-react';
+import { Cpu, Globe, HelpCircle, Plus, ShieldCheck } from 'lucide-react';
+import { useStudioStore } from '../stores/useStudioStore';
 import { Button } from './Button';
 
 interface EmptyStateProps {
@@ -6,6 +7,8 @@ interface EmptyStateProps {
 }
 
 export function EmptyState({ onCreateServer }: EmptyStateProps) {
+  const setTourOpen = useStudioStore((s) => s.setTourOpen);
+
   return (
     <div className="flex-1 flex items-center justify-center p-8">
       <div className="max-w-lg w-full text-center space-y-6">
@@ -47,7 +50,7 @@ export function EmptyState({ onCreateServer }: EmptyStateProps) {
           </div>
         </div>
 
-        <div>
+        <div className="flex items-center justify-center gap-2.5">
           <Button
             variant="primary"
             size="md"
@@ -55,6 +58,14 @@ export function EmptyState({ onCreateServer }: EmptyStateProps) {
             onClick={onCreateServer}
           >
             Create Your First Server
+          </Button>
+          <Button
+            variant="secondary"
+            size="md"
+            icon={<HelpCircle className="h-4 w-4" />}
+            onClick={() => setTourOpen(true)}
+          >
+            Mulai Tour Panduan
           </Button>
         </div>
       </div>

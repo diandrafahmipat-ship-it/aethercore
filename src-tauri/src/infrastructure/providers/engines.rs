@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -15,31 +17,37 @@ pub struct ResolvedEngineArtifact {
     pub requires_installer_run: bool,
 }
 
+// =========================================================================
+// PaperMC Fill v3 API structs (Paper & Folia)
+// Docs: https://fill.papermc.io/v3/projects/{project}
+// =========================================================================
+
 #[derive(Deserialize)]
-struct PaperProjectResp {
-    versions: Vec<String>,
+struct PaperFillV3ProjectResp {
+    versions: HashMap<String, Vec<String>>,
 }
 
 #[derive(Deserialize)]
-struct PaperVersionResp {
-    builds: Vec<u64>,
+struct PaperFillV3BuildResp {
+    id: u64,
+    downloads: HashMap<String, PaperFillV3Download>,
 }
 
 #[derive(Deserialize)]
-struct PaperBuildResp {
-    downloads: PaperDownloads,
-}
-
-#[derive(Deserialize)]
-struct PaperDownloads {
-    application: PaperApplication,
-}
-
-#[derive(Deserialize)]
-struct PaperApplication {
+struct PaperFillV3Download {
     name: String,
-    sha256: String,
+    url: String,
+    checksums: PaperFillV3Checksums,
 }
+
+#[derive(Deserialize)]
+struct PaperFillV3Checksums {
+    sha256: Option<String>,
+}
+
+// =========================================================================
+// Other Engine Upstream Structs
+// =========================================================================
 
 #[derive(Deserialize)]
 struct PurpurProjectResp {
@@ -98,7 +106,7 @@ struct MojangDownloadFile {
 
 #[derive(Deserialize)]
 struct McJarsTypesResp {
-    builds: std::collections::HashMap<String, serde_json::Value>,
+    builds: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -110,22 +118,102 @@ struct McJarsBuildsResp {
 struct McJarsBuild {
     #[serde(rename = "projectVersionId")]
     project_version_id: Option<String>,
+    #[serde(rename = "buildNumber")]
+    build_number: Option<u64>,
     #[serde(rename = "jarUrl")]
     jar_url: Option<String>,
     #[serde(rename = "zipUrl")]
     zip_url: Option<String>,
-    changes: Option<Vec<String>>,
     id: Option<u64>,
 }
 
 #[derive(Deserialize)]
 struct ForgePromotions {
-    promos: std::collections::HashMap<String, String>,
+    promos: HashMap<String, String>,
 }
 
 #[derive(Deserialize)]
 struct NeoForgeVersions {
     versions: Vec<String>,
+}
+
+/// Parses numeric version segments for accurate descending Minecraft version ordering
+/// across both classic `1.21.4` and modern `26.4.1` schemes (placing stable releases ahead of rc/pre).
+pub fn compare_mc_version_desc(a: &str, b: &str) -> Ordering {
+    let parse_key = |v: &str| -> (Vec<u32>, bool) {
+        let is_stable = !v.contains("-rc")
+            && !v.contains("-pre")
+            && !v.contains("snapshot")
+            && !v.contains("-beta");
+        let base = v.split('-').next().unwrap_or(v);
+        let nums = base
+            .split('.')
+            .map(|p| p.parse::<u32>().unwrap_or(0))
+            .collect::<Vec<_>>();
+        (nums, is_stable)
+    };
+
+    let (nums_a, stable_a) = parse_key(a);
+    let (nums_b, stable_b) = parse_key(b);
+
+    nums_b
+        .cmp(&nums_a)
+        .then_with(|| stable_b.cmp(&stable_a))
+        .then_with(|| b.cmp(a))
+}
+
+/// Parses a PaperMC Fill v3 project JSON payload into a sorted list of versions (newest stable first).
+pub fn parse_paper_fill_v3_versions(raw_json: &str) -> DomainResult<Vec<String>> {
+    let resp: PaperFillV3ProjectResp = serde_json::from_str(raw_json)
+        .map_err(|e| DomainError::Network(format!("Invalid PaperMC Fill v3 project JSON: {e}")))?;
+
+    let mut all_versions: Vec<String> = resp
+        .versions
+        .into_values()
+        .flatten()
+        .filter(|v| !v.contains("-rc-") && !v.contains("-pre-"))
+        .collect();
+
+    if all_versions.is_empty() {
+        let fallback: PaperFillV3ProjectResp = serde_json::from_str(raw_json).map_err(|e| {
+            DomainError::Network(format!("Invalid PaperMC Fill v3 project JSON: {e}"))
+        })?;
+        all_versions = fallback.versions.into_values().flatten().collect();
+    }
+
+    all_versions.sort_by(|a, b| compare_mc_version_desc(a, b));
+    all_versions.dedup();
+    Ok(all_versions)
+}
+
+/// Parses a PaperMC Fill v3 build JSON payload into a `ResolvedEngineArtifact`.
+pub fn parse_paper_fill_v3_build(
+    project: &str,
+    mc_version: &str,
+    raw_json: &str,
+) -> DomainResult<ResolvedEngineArtifact> {
+    let build: PaperFillV3BuildResp = serde_json::from_str(raw_json)
+        .map_err(|e| DomainError::Network(format!("Invalid PaperMC Fill v3 build JSON: {e}")))?;
+
+    let dl = build
+        .downloads
+        .get("server:default")
+        .or_else(|| build.downloads.values().next())
+        .ok_or_else(|| {
+            DomainError::NotFound(format!(
+                "No downloadable server jar in Fill v3 build {} for {project} {mc_version}",
+                build.id
+            ))
+        })?;
+
+    let _ = &dl.name;
+    Ok(ResolvedEngineArtifact {
+        download_url: dl.url.clone(),
+        filename: "server.jar".to_string(),
+        build_label: format!("{project}-{mc_version}-{}", build.id),
+        sha256: dl.checksums.sha256.clone(),
+        requires_installer_run: false,
+    })
 }
 
 /// Fetches available Minecraft versions dynamically from official upstream APIs for any engine.
@@ -140,15 +228,29 @@ pub async fn fetch_engine_versions(
             } else {
                 "paper"
             };
-            let url = format!("https://api.papermc.io/v2/projects/{project}");
-            let mut resp: PaperProjectResp = http.get_json(&url).await?;
-            resp.versions.reverse();
-            Ok(resp.versions)
+            let url = format!("https://fill.papermc.io/v3/projects/{project}");
+            let raw = http
+                .inner()
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| DomainError::Network(format!("GET {url} failed: {e}")))?;
+            if !raw.status().is_success() {
+                return Err(DomainError::Network(format!(
+                    "GET {url} returned HTTP {}",
+                    raw.status()
+                )));
+            }
+            let text = raw
+                .text()
+                .await
+                .map_err(|e| DomainError::Network(format!("Read {url} failed: {e}")))?;
+            parse_paper_fill_v3_versions(&text)
         }
         ServerEngine::Purpur => {
             let mut resp: PurpurProjectResp =
                 http.get_json("https://api.purpurmc.org/v2/purpur").await?;
-            resp.versions.reverse();
+            resp.versions.sort_by(|a, b| compare_mc_version_desc(a, b));
             Ok(resp.versions)
         }
         ServerEngine::Fabric => {
@@ -174,17 +276,21 @@ pub async fn fetch_engine_versions(
         }
         ServerEngine::Forge => {
             let promos: ForgePromotions = http
-                .get_json("https://files.minecraftforge.net/net/minecraftforge/promotions_slim.json")
+                .get_json(
+                    "https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json",
+                )
                 .await?;
             let mut versions: Vec<String> = promos
                 .promos
                 .keys()
-                .filter_map(|k| k.strip_suffix("-recommended").or_else(|| k.strip_suffix("-latest")))
+                .filter_map(|k| {
+                    k.strip_suffix("-recommended")
+                        .or_else(|| k.strip_suffix("-latest"))
+                })
                 .map(ToString::to_string)
                 .collect();
-            versions.sort();
+            versions.sort_by(|a, b| compare_mc_version_desc(a, b));
             versions.dedup();
-            versions.reverse();
             Ok(versions)
         }
         ServerEngine::Neoforge => {
@@ -193,24 +299,25 @@ pub async fn fetch_engine_versions(
                     "https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge",
                 )
                 .await?;
-            // Map NeoForge version (e.g. 21.1.72 -> MC 1.21.1)
             let mut mc_versions: Vec<String> = data
                 .versions
                 .iter()
+                .filter(|v| !v.contains("craftmine") && !v.contains("-beta"))
                 .filter_map(|v| {
                     let mut parts = v.split('.');
-                    let major = parts.next()?;
+                    let major = parts.next()?.parse::<u32>().ok()?;
                     let minor = parts.next()?;
-                    if minor == "0" {
+                    if major >= 26 {
+                        Some(format!("{major}.{minor}"))
+                    } else if minor == "0" {
                         Some(format!("1.{major}"))
                     } else {
                         Some(format!("1.{major}.{minor}"))
                     }
                 })
                 .collect();
-            mc_versions.sort();
+            mc_versions.sort_by(|a, b| compare_mc_version_desc(a, b));
             mc_versions.dedup();
-            mc_versions.reverse();
             Ok(mc_versions)
         }
         ServerEngine::Spigot | ServerEngine::Craftbukkit => {
@@ -222,13 +329,11 @@ pub async fn fetch_engine_versions(
             let url = format!("https://versions.mcjars.app/api/v2/builds/{key}");
             if let Ok(resp) = http.get_json::<McJarsTypesResp>(&url).await {
                 let mut keys: Vec<String> = resp.builds.into_keys().collect();
-                keys.sort();
-                keys.reverse();
+                keys.sort_by(|a, b| compare_mc_version_desc(a, b));
                 if !keys.is_empty() {
                     return Ok(keys);
                 }
             }
-            // Fallback to Mojang release versions list
             let manifest: MojangManifest = http
                 .get_json("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json")
                 .await?;
@@ -256,29 +361,26 @@ pub async fn resolve_engine_artifact(
             } else {
                 "paper"
             };
-            let ver_url = format!(
-                "https://api.papermc.io/v2/projects/{project}/versions/{mc_version}"
+            let url = format!(
+                "https://fill.papermc.io/v3/projects/{project}/versions/{mc_version}/builds/latest"
             );
-            let ver: PaperVersionResp = http.get_json(&ver_url).await?;
-            let latest_build = ver.builds.into_iter().last().ok_or_else(|| {
-                DomainError::NotFound(format!("No builds found for {project} {mc_version}"))
-            })?;
-            let build_url = format!(
-                "https://api.papermc.io/v2/projects/{project}/versions/{mc_version}/builds/{latest_build}"
-            );
-            let build: PaperBuildResp = http.get_json(&build_url).await?;
-            let app = build.downloads.application;
-            let download_url = format!(
-                "https://api.papermc.io/v2/projects/{project}/versions/{mc_version}/builds/{latest_build}/downloads/{}",
-                app.name
-            );
-            Ok(ResolvedEngineArtifact {
-                download_url,
-                filename: "server.jar".to_string(),
-                build_label: format!("{project}-{mc_version}-{latest_build}"),
-                sha256: Some(app.sha256),
-                requires_installer_run: false,
-            })
+            let resp = http
+                .inner()
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| DomainError::Network(format!("GET {url} failed: {e}")))?;
+            if !resp.status().is_success() {
+                return Err(DomainError::Network(format!(
+                    "GET {url} returned HTTP {}",
+                    resp.status()
+                )));
+            }
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| DomainError::Network(format!("Read {url} failed: {e}")))?;
+            parse_paper_fill_v3_build(project, mc_version, &body)
         }
         ServerEngine::Purpur => {
             let ver_url = format!("https://api.purpurmc.org/v2/purpur/{mc_version}");
@@ -351,7 +453,9 @@ pub async fn resolve_engine_artifact(
         }
         ServerEngine::Forge => {
             let promos: ForgePromotions = http
-                .get_json("https://files.minecraftforge.net/net/minecraftforge/promotions_slim.json")
+                .get_json(
+                    "https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json",
+                )
                 .await?;
             let forge_ver = promos
                 .promos
@@ -414,13 +518,13 @@ pub async fn resolve_engine_artifact(
             let latest = resp.builds.into_iter().next().ok_or_else(|| {
                 DomainError::NotFound(format!("No {key} build found for {mc_version}"))
             })?;
-            let _ = &latest.changes;
             let dl_url = latest
                 .jar_url
                 .or(latest.zip_url)
                 .ok_or_else(|| DomainError::NotFound(format!("No download URL for {key}")))?;
             let label = latest
                 .project_version_id
+                .or_else(|| latest.build_number.map(|n| n.to_string()))
                 .or_else(|| latest.id.map(|i| i.to_string()))
                 .unwrap_or_else(|| "latest".to_string());
             Ok(ResolvedEngineArtifact {

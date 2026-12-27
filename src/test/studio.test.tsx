@@ -3,6 +3,7 @@ import { render, screen, fireEvent } from '@testing-library/react';
 import { formatBytes, formatDuration, formatNumber } from '../components/format';
 import { StatusDot } from '../components/StatusDot';
 import { EmptyState } from '../components/EmptyState';
+import { OnboardingTour } from '../components/OnboardingTour';
 import { NewServerWizard } from '../features/servers/NewServerWizard';
 import { useStudioStore } from '../stores/useStudioStore';
 
@@ -26,12 +27,14 @@ describe('AetherCore formatting utilities', () => {
 
 describe('useStudioStore live state reducers', () => {
   beforeEach(() => {
+    window.localStorage.clear();
     useStudioStore.setState({
       servers: [],
       selectedServerId: null,
       consoleLogs: {},
       toasts: [],
       wizardOpen: false,
+      tourOpen: false,
     });
   });
 
@@ -66,7 +69,7 @@ describe('Minimalist UI components', () => {
   });
 
   it('walks through 3-step NewServerWizard with Universal Cross-Play enabled by default', () => {
-    useStudioStore.setState({ wizardOpen: true });
+    useStudioStore.setState({ wizardOpen: true, tourOpen: false });
     render(<NewServerWizard />);
 
     expect(screen.getByText('Create Universal Server')).toBeInTheDocument();
@@ -84,5 +87,24 @@ describe('Minimalist UI components', () => {
     fireEvent.click(screen.getByText('Continue'));
     expect(screen.getByText('Low Latency (ZGC)')).toBeInTheDocument();
     expect(screen.getByText('Create & Prepare Server')).toBeInTheDocument();
+  });
+
+  it('supports per-step Skip and full-tour Skip with persistence in OnboardingTour', () => {
+    window.localStorage.clear();
+    useStudioStore.setState({ tourOpen: true });
+    render(<OnboardingTour />);
+
+    expect(screen.getByText('Tutorial 1 / 7')).toBeInTheDocument();
+    expect(screen.getByText('Selamat Datang di AetherCore Studio')).toBeInTheDocument();
+
+    // Skip single step
+    fireEvent.click(screen.getByText('Skip Langkah Ini'));
+    expect(screen.getByText('Tutorial 2 / 7')).toBeInTheDocument();
+    expect(screen.getByText('Buat & Kelola Banyak Server (+ New)')).toBeInTheDocument();
+
+    // Skip full tour at any step
+    fireEvent.click(screen.getByText('Skip Semua Tutorial'));
+    expect(useStudioStore.getState().tourOpen).toBe(false);
+    expect(window.localStorage.getItem('aethercore_onboarding_done_v1')).toBe('true');
   });
 });
