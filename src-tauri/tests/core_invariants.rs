@@ -519,3 +519,28 @@ fn playit_v2_stdio_ipc_lifecycle_parser_extracts_subscribe_and_events() {
     assert_eq!(lc2.get("state").and_then(|v| v.as_str()), Some("running"));
 }
 
+#[test]
+fn parallel_range_splitter_covers_exact_file_bytes() {
+    use aethercore_lib::infrastructure::providers::http::split_byte_ranges;
+
+    let ranges = split_byte_ranges(61_180_668, 6);
+    assert_eq!(ranges.len(), 6);
+    assert_eq!(ranges.first().unwrap().0, 0);
+    assert_eq!(ranges.last().unwrap().1, 61_180_667);
+
+    let mut total = 0u64;
+    for pair in ranges.windows(2) {
+        assert_eq!(pair[0].1 + 1, pair[1].0, "byte ranges must be contiguous");
+    }
+    for (s, e) in &ranges {
+        assert!(e >= s);
+        total += e - s + 1;
+    }
+    assert_eq!(total, 61_180_668);
+
+    // Remainder distribution & edge cases
+    assert_eq!(split_byte_ranges(10, 6), vec![(0, 1), (2, 3), (4, 5), (6, 7), (8, 8), (9, 9)]);
+    assert!(split_byte_ranges(0, 6).is_empty());
+}
+
+

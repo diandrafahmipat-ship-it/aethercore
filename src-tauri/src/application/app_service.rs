@@ -526,15 +526,15 @@ impl AppService {
     pub async fn provision_java(&self, major_version: u32) -> DomainResult<JavaRuntimeInfo> {
         let task_id = format!("jdk-{major_version}");
         let events = Arc::clone(&self.events);
-        let stage = format!("Java Runtime (Temurin JDK {major_version})");
-        let label = format!("Mengunduh Eclipse Temurin JDK {major_version}...");
+        let stage = format!("Java Runtime (JRE {major_version} · 6x Parallel CDN)");
+        let label = format!("Mengunduh Java {major_version} JRE (~58 MB · 6 koneksi paralel)...");
 
         self.events.emit_download_progress(DownloadProgressEvent {
             task_id: task_id.clone(),
             server_id: None,
             stage: stage.clone(),
-            label: format!("Mencari rilis terbaru Adoptium Temurin JDK {major_version}..."),
-            next_goal: "Berikutnya: Unduh, verifikasi SHA256, dan ekstrak JDK ke direktori internal."
+            label: format!("Memilih mirror CDN tercepat untuk Java {major_version} JRE..."),
+            next_goal: "Berikutnya: Unduh JRE ringan (~58 MB) secara 6x paralel, verifikasi SHA256, dan ekstrak."
                 .into(),
             current_step: 1,
             total_steps: 3,
@@ -544,12 +544,12 @@ impl AppService {
             progress_pct: 5.0,
             steps: vec![
                 TaskStepStatus {
-                    title: "Cek API Adoptium (Temurin)".into(),
+                    title: "Pilih Mirror CDN Tercepat (Zulu / Temurin JRE)".into(),
                     state: TaskStepState::Active,
-                    detail: Some(format!("JDK {major_version}")),
+                    detail: Some(format!("JRE {major_version}")),
                 },
                 TaskStepStatus {
-                    title: "Unduh & Verifikasi SHA256".into(),
+                    title: "Unduh 6x Paralel & Verifikasi SHA256".into(),
                     state: TaskStepState::Pending,
                     detail: None,
                 },
@@ -565,14 +565,14 @@ impl AppService {
         let task_id_c = task_id.clone();
         let stage_c = stage.clone();
         let label_c = label.clone();
-        let info = provision_temurin_jdk(
+        let res = provision_temurin_jdk(
             &self.http,
             &self.runtimes_dir(),
             major_version,
             move |downloaded, total, speed_bps| {
                 let pct = total
                     .filter(|&t| t > 0)
-                    .map(|t| 10.0 + (downloaded as f32 / t as f32) * 75.0)
+                    .map(|t| 10.0 + (downloaded as f32 / t as f32) * 80.0)
                     .unwrap_or(25.0);
                 events.emit_download_progress(DownloadProgressEvent {
                     task_id: task_id_c.clone(),
@@ -588,12 +588,12 @@ impl AppService {
                     progress_pct: pct,
                     steps: vec![
                         TaskStepStatus {
-                            title: "Cek API Adoptium (Temurin)".into(),
+                            title: "Pilih Mirror CDN Tercepat (Zulu / Temurin JRE)".into(),
                             state: TaskStepState::Done,
                             detail: None,
                         },
                         TaskStepStatus {
-                            title: "Unduh & Verifikasi SHA256".into(),
+                            title: "Unduh 6x Paralel & Verifikasi SHA256".into(),
                             state: TaskStepState::Active,
                             detail: Some(format!("{:.1} MB", downloaded as f64 / 1_048_576.0)),
                         },
@@ -607,13 +607,35 @@ impl AppService {
                 });
             },
         )
-        .await?;
+        .await;
+
+        let info = match res {
+            Ok(info) => info,
+            Err(err) => {
+                self.events.emit_download_progress(DownloadProgressEvent {
+                    task_id,
+                    server_id: None,
+                    stage,
+                    label: format!("Gagal mengunduh Java {major_version} JRE"),
+                    next_goal: "Silakan coba klik Start lagi — potongan file yang sudah terunduh akan dilanjutkan otomatis.".into(),
+                    current_step: 2,
+                    total_steps: 3,
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    speed_bps: 0,
+                    progress_pct: 100.0,
+                    steps: vec![],
+                    done: true,
+                });
+                return Err(err);
+            }
+        };
 
         self.events.emit_download_progress(DownloadProgressEvent {
             task_id,
             server_id: None,
             stage,
-            label: format!("Eclipse Temurin JDK {major_version} siap digunakan!"),
+            label: format!("Java {major_version} JRE siap digunakan!"),
             next_goal: "Runtime Java siap dipakai untuk menjalankan server Minecraft.".into(),
             current_step: 3,
             total_steps: 3,
@@ -623,12 +645,12 @@ impl AppService {
             progress_pct: 100.0,
             steps: vec![
                 TaskStepStatus {
-                    title: "Cek API Adoptium (Temurin)".into(),
+                    title: "Pilih Mirror CDN Tercepat (Zulu / Temurin JRE)".into(),
                     state: TaskStepState::Done,
                     detail: None,
                 },
                 TaskStepStatus {
-                    title: "Unduh & Verifikasi SHA256".into(),
+                    title: "Unduh 6x Paralel & Verifikasi SHA256".into(),
                     state: TaskStepState::Done,
                     detail: None,
                 },

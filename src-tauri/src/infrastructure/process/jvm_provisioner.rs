@@ -265,58 +265,183 @@ pub fn select_best_java(
     compatible.first().cloned().cloned()
 }
 
-/// Downloads and unpacks Eclipse Temurin JDK (17, 21, 22, or 25 LTS) via Adoptium API into `runtimes_dir`.
+#[derive(Deserialize)]
+struct AzulPackageSummary {
+    package_uuid: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct AzulPackageDetail {
+    name: String,
+    download_url: String,
+    sha256_hash: Option<String>,
+}
+
+struct ResolvedJavaPackage {
+    provider_label: String,
+    filename: String,
+    download_url: String,
+    sha256: Option<String>,
+    dir_tag: String,
+}
+
+fn azul_os() -> DomainResult<(&'static str, &'static str)> {
+    if cfg!(target_os = "linux") {
+        Ok(("linux", "tar.gz"))
+    } else if cfg!(target_os = "windows") {
+        Ok(("windows", "zip"))
+    } else if cfg!(target_os = "macos") {
+        Ok(("macos", "tar.gz"))
+    } else {
+        Err(DomainError::Process(
+            "Unsupported operating system for Java JRE provisioning".into(),
+        ))
+    }
+}
+
+async fn resolve_azul_zulu_jre(
+    http: &HttpClient,
+    major_version: u32,
+) -> Option<ResolvedJavaPackage> {
+    let (os, archive_type) = azul_os().ok()?;
+    let arch = adoptium_arch().ok()?;
+    let list_url = format!(
+        "https://api.azul.com/metadata/v1/zulu/packages/?java_version={major_version}&os={os}&arch={arch}&archive_type={archive_type}&java_package_type=jre&javafx_bundled=false&crac_supported=false&hw_bitness=64&latest=true&release_status=ga&availability_types=CA"
+    );
+
+    let list: Vec<AzulPackageSummary> = http.get_json(&list_url).await.ok()?;
+    let candidate = list
+        .into_iter()
+        .find(|p| !p.name.to_ascii_lowercase().contains("musl"))?;
+
+    let detail_url = format!(
+        "https://api.azul.com/metadata/v1/zulu/packages/{}",
+        candidate.package_uuid
+    );
+    let detail: AzulPackageDetail = http.get_json(&detail_url).await.ok()?;
+    let sha = detail.sha256_hash.filter(|s| s.len() == 64)?;
+
+    Some(ResolvedJavaPackage {
+        provider_label: format!("Azul Zulu JRE {major_version} (Cloudflare CDN)"),
+        filename: detail.name,
+        download_url: detail.download_url,
+        sha256: Some(sha),
+        dir_tag: format!("zulu-jre-{major_version}"),
+    })
+}
+
+async fn resolve_adoptium_package(
+    http: &HttpClient,
+    major_version: u32,
+    image_type: &str,
+) -> DomainResult<ResolvedJavaPackage> {
+    let os = adoptium_os()?;
+    let arch = adoptium_arch()?;
+    let api_url = format!(
+        "https://api.adoptium.net/v3/assets/latest/{major_version}/hotspot?architecture={arch}&image_type={image_type}&os={os}&vendor=eclipse"
+    );
+
+    let assets: Vec<AdoptiumAsset> = http.get_json(&api_url).await?;
+    let asset = assets.into_iter().next().ok_or_else(|| {
+        DomainError::NotFound(format!(
+            "No Eclipse Temurin {image_type} {major_version} binary found for {os}/{arch}"
+        ))
+    })?;
+
+    Ok(ResolvedJavaPackage {
+        provider_label: format!(
+            "Eclipse Temurin {} {major_version}",
+            image_type.to_ascii_uppercase()
+        ),
+        filename: asset.binary.package.name,
+        download_url: asset.binary.package.link,
+        sha256: Some(asset.binary.package.checksum),
+        dir_tag: format!("temurin-{image_type}-{major_version}-{}", asset.release_name),
+    })
+}
+
+/// Downloads and unpacks a compact (~55 MB) SHA256-verified Java JRE (17, 21, 22, or 25 LTS) into `runtimes_dir`.
+/// Prefers Azul Zulu JRE on Cloudflare Global CDN (2.4x smaller than JDK + regional edge speed)
+/// and falls back seamlessly to Adoptium Eclipse Temurin JRE -> JDK if needed.
 pub async fn provision_temurin_jdk<F>(
     http: &HttpClient,
     runtimes_dir: &Path,
     major_version: u32,
-    on_progress: F,
+    mut on_progress: F,
 ) -> DomainResult<JavaRuntimeInfo>
 where
     F: FnMut(u64, Option<u64>, u64),
 {
     if !matches!(major_version, 17 | 21 | 22 | 25) {
         return Err(DomainError::Validation(format!(
-            "Supported managed Temurin JDK versions are 17, 21, 22, and 25 (got {major_version})"
+            "Supported managed Java versions are 17, 21, 22, and 25 (got {major_version})"
         )));
     }
 
-    let os = adoptium_os()?;
-    let arch = adoptium_arch()?;
-    let api_url = format!(
-        "https://api.adoptium.net/v3/assets/latest/{major_version}/hotspot?architecture={arch}&image_type=jdk&os={os}&vendor=eclipse"
-    );
+    tokio::fs::create_dir_all(runtimes_dir).await?;
 
-    let assets: Vec<AdoptiumAsset> = http.get_json(&api_url).await?;
-    let asset = assets.into_iter().next().ok_or_else(|| {
-        DomainError::NotFound(format!(
-            "No Eclipse Temurin JDK {major_version} binary found for {os}/{arch}"
-        ))
+    // Build ordered SHA256-verified JRE candidate list (Cloudflare CDN first, Adoptium JRE second, JDK fallback)
+    let mut candidates: Vec<ResolvedJavaPackage> = Vec::new();
+    if let Some(zulu) = resolve_azul_zulu_jre(http, major_version).await {
+        candidates.push(zulu);
+    }
+    if let Ok(temurin_jre) = resolve_adoptium_package(http, major_version, "jre").await {
+        candidates.push(temurin_jre);
+    }
+    if candidates.is_empty() {
+        candidates.push(resolve_adoptium_package(http, major_version, "jdk").await?);
+    }
+
+    let mut chosen: Option<(ResolvedJavaPackage, PathBuf)> = None;
+    let mut last_err: Option<DomainError> = None;
+
+    for pkg in candidates {
+        let archive_path = runtimes_dir.join(&pkg.filename);
+        tracing::info!(
+            "Provisioning {} from {}",
+            pkg.provider_label,
+            pkg.download_url
+        );
+        match http
+            .download_file_with_speed(
+                &pkg.download_url,
+                &archive_path,
+                pkg.sha256.as_deref(),
+                &mut on_progress,
+            )
+            .await
+        {
+            Ok(_) => {
+                chosen = Some((pkg, archive_path));
+                break;
+            }
+            Err(e) => {
+                tracing::warn!("Mirror {} failed: {e}", pkg.provider_label);
+                last_err = Some(e);
+            }
+        }
+    }
+
+    let (pkg, archive_path) = chosen.ok_or_else(|| {
+        last_err.unwrap_or_else(|| {
+            DomainError::Network(format!("Failed downloading Java {major_version} runtime"))
+        })
     })?;
 
-    tokio::fs::create_dir_all(runtimes_dir).await?;
-    let archive_path = runtimes_dir.join(&asset.binary.package.name);
-    http.download_file_with_speed(
-        &asset.binary.package.link,
-        &archive_path,
-        Some(&asset.binary.package.checksum),
-        on_progress,
-    )
-    .await?;
-
-    let target_dir = runtimes_dir.join(format!("temurin-{major_version}-{}", asset.release_name));
+    let target_dir = runtimes_dir.join(&pkg.dir_tag);
     let archive_clone = archive_path.clone();
     let target_clone = target_dir.clone();
 
     tokio::task::spawn_blocking(move || extract_jdk_archive(&archive_clone, &target_clone))
         .await
-        .map_err(|e| DomainError::Internal(format!("JDK extraction join error: {e}")))??;
+        .map_err(|e| DomainError::Internal(format!("Java runtime extraction join error: {e}")))??;
 
     let _ = tokio::fs::remove_file(&archive_path).await;
 
     let java_bin = find_java_bin_under(&target_dir).ok_or_else(|| {
         DomainError::Process(format!(
-            "Extracted Temurin JDK {major_version} missing java binary under {}",
+            "Extracted Java {major_version} missing java binary under {}",
             target_dir.display()
         ))
     })?;

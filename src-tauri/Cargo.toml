@@ -1,6 +1,6 @@
 [package]
 name = "aethercore"
-version = "1.0.4"
+version = "1.0.5"
 description = "AetherCore — Cross-Platform 24/7 Minecraft Universal Server Studio"
 authors = ["AetherCore Engineering"]
 edition = "2021"

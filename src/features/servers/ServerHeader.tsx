@@ -5,6 +5,7 @@ import {
   Globe,
   HardDrive,
   Layers,
+  Loader2,
   Play,
   RotateCw,
   Settings,
@@ -37,6 +38,7 @@ export function ServerHeader({ server }: ServerHeaderProps) {
   const setActiveTab = useStudioStore((s) => s.setActiveTab);
   const tunnel = useStudioStore((s) => s.tunnelStatus[server.instance.id]);
   const refreshServers = useStudioStore((s) => s.refreshServers);
+  const clearDownloadProgress = useStudioStore((s) => s.clearDownloadProgress);
   const pushToast = useStudioStore((s) => s.pushToast);
 
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -60,6 +62,7 @@ export function ServerHeader({ server }: ServerHeaderProps) {
       if (kind === 'kill') await api.killServer(id);
       await refreshServers();
     } catch (err) {
+      clearDownloadProgress();
       pushToast('error', `Failed to ${kind} server`, formatIpcError(err));
     } finally {
       setBusyAction(null);
@@ -130,10 +133,16 @@ export function ServerHeader({ server }: ServerHeaderProps) {
               variant="emerald"
               size="sm"
               disabled={busyAction !== null || isTransitioning}
-              icon={<Play className="h-3.5 w-3.5 fill-current" />}
+              icon={
+                busyAction === 'start' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                )
+              }
               onClick={() => void runAction('start')}
             >
-              Start
+              {busyAction === 'start' ? 'Preparing...' : 'Start'}
             </Button>
           ) : (
             <>

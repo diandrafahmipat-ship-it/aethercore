@@ -142,12 +142,17 @@ export function TaskProgressPanel({
   );
 }
 
-/// Floating activity tracker shown for all non-wizard background downloads (JDK, Playit.gg, Mods/Plugins).
+/// Floating activity tracker shown for all non-wizard background downloads (Java JRE, Playit.gg, Mods/Plugins).
 export function GlobalProgressOverlay() {
   const activeDownload = useStudioStore((s) => s.activeDownload);
   const wizardOpen = useStudioStore((s) => s.wizardOpen);
 
   const visible = Boolean(activeDownload && !activeDownload.done && !wizardOpen);
+  const dl = activeDownload?.downloadedBytes ?? 0;
+  const total = activeDownload?.totalBytes ?? null;
+  const speed = activeDownload?.speedBps ?? 0;
+  const etaSeconds =
+    total && total > dl && speed > 0 ? Math.max(1, Math.round((total - dl) / speed)) : null;
 
   return (
     <AnimatePresence>
@@ -157,7 +162,7 @@ export function GlobalProgressOverlay() {
           animate={{ opacity: 1, y: 0, scale: 1 }}
           exit={{ opacity: 0, y: 8, scale: 0.98 }}
           transition={{ duration: 0.16 }}
-          className="fixed bottom-4 left-[268px] z-40 w-[390px] bg-[#14161B] border border-white/12 rounded-xl p-3.5 shadow-2xl space-y-2.5"
+          className="fixed bottom-4 left-[268px] z-40 w-[410px] bg-[#14161B] border border-white/12 rounded-xl p-3.5 shadow-2xl space-y-2.5"
         >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
@@ -180,12 +185,23 @@ export function GlobalProgressOverlay() {
 
           <div className="flex items-center justify-between gap-2 text-[11px] text-[#D1D5DB]">
             <span className="truncate">{activeDownload.label}</span>
-            {activeDownload.speedBps > 0 && (
-              <span className="font-mono tabular-nums text-[#9CA3AF] shrink-0">
-                {formatBytes(activeDownload.speedBps)}/s
+            {speed > 0 && (
+              <span className="font-mono tabular-nums text-emerald-300 shrink-0">
+                {formatBytes(speed)}/s
               </span>
             )}
           </div>
+
+          {(dl > 0 || etaSeconds !== null) && (
+            <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono tabular-nums text-[#9CA3AF]">
+              <span>
+                {total && total > 0
+                  ? `${formatBytes(dl)} / ${formatBytes(total)}`
+                  : `${formatBytes(dl)} terunduh`}
+              </span>
+              {etaSeconds !== null && <span>~{formatDuration(etaSeconds)} lagi</span>}
+            </div>
+          )}
 
           <div className="text-[11px] text-[#9CA3AF] bg-[#0E1014] border border-white/[0.06] rounded-md px-2.5 py-1.5 flex items-start gap-1.5">
             <ArrowRight className="h-3 w-3 text-emerald-400 shrink-0 mt-0.5" />

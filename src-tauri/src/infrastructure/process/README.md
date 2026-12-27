@@ -4,7 +4,7 @@
 Manages JVM discovery & Eclipse Temurin JDK auto-provisioning, GC flag tuning, async Minecraft server process execution with log rotation, and cross-platform OS anti-sleep hooks.
 
 ## 2. Public Interface / Exports
-- `jvm_provisioner::{detect_java_runtimes, probe_java_binary, parse_java_major, required_java_major, select_best_java, provision_temurin_jdk}` — Maps Minecraft versions to required Java (`25` for MC `26.1+`, `21` for `1.20.5–1.21.x`, `17` for older), selects compatible runtimes, and downloads SHA256-verified Eclipse Temurin JDK 17/21/22/25 from Adoptium.
+- `jvm_provisioner::{detect_java_runtimes, probe_java_binary, parse_java_major, required_java_major, select_best_java, provision_temurin_jdk}` — Maps Minecraft versions to required Java (`25` for MC `26.1+`, `21` for `1.20.5–1.21.x`, `17` for older), selects compatible runtimes, and downloads compact (~55 MB) SHA256-verified JREs via Cloudflare-backed Azul Zulu JRE primary mirror with Adoptium Eclipse Temurin JRE/JDK fallback.
 - `jvm_flags::build_jvm_flags` — Produces Java-version-safe Generational ZGC, Aikar's G1GC, or Low-RAM Laptop flags clamped to safe host RAM bounds.
 - `runner::{RunningServerHandle, RunnerObserver, ConsoleLogStore, spawn_jvm_server, wait_for_save_flush}` — Spawns JVM, pipes stdin/stdout/stderr, rotates 10 MiB log files, tracks players/TPS/Chunky, and notifies `save-all flush` waiters.
 - `anti_sleep::AntiSleepController` — Reference-counted OS sleep inhibitor (`systemd-inhibit` / `SetThreadExecutionState` / `caffeinate`).
