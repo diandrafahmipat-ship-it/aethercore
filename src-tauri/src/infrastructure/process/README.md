@@ -15,8 +15,8 @@ Manages JVM discovery & Eclipse Temurin JDK auto-provisioning, GC flag tuning, a
 
 ## 4. Key Invariants & Edge Cases
 - `AntiSleepController::drop` always terminates spawned OS inhibitor helpers cleanly.
-- `build_jvm_flags` omits `-XX:+ZGenerational` on Java 24/25+ (where Generational ZGC is the sole default mode per JEP 490), passes `-XX:+ZGenerational` only on Java 21–23, and falls back to Aikar's G1GC below Java 21.
-- `spawn_jvm_server` sets `CREATE_NO_WINDOW` on Windows and `kill_on_drop(true)` everywhere.
+- `build_jvm_flags` omits `-XX:+ZGenerational` on Java 24/25+ (where Generational ZGC is the sole default mode per JEP 490), passes `-XX:+ZGenerational` only on Java 21–23, enables `-XX:SoftMaxHeapSize` (~75% of Xmx) + `-XX:+ZUncommit` + `-XX:ZUncommitDelay=30` (without `-XX:+AlwaysPreTouch`) so laptops never swap-thrash, and falls back to Aikar's G1GC below Java 21.
+- `spawn_jvm_server` streams logs through a dedicated persistent buffered file writer (`BufWriter`, 200ms flush, 10 MiB rotation) so high-volume Forge/entity warning bursts never stall stdout/stderr piping, and sets `CREATE_NO_WINDOW` on Windows and `kill_on_drop(true)` everywhere.
 
 ## 5. File Map
 - `mod.rs` — Exports process submodules.

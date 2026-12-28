@@ -302,66 +302,105 @@ export function OverviewConsoleTab({ server }: OverviewConsoleTabProps) {
             <p className="text-xs text-[#9CA3AF]">
               {hasPublicEndpoint
                 ? isAutonomousMode
-                  ? hasBedrock4gReady
-                    ? `Java berjalan super cepat tanpa website via AetherNet QUIC; Bedrock aktif dengan jalur UDP terverifikasi (${advertisedEndpoints[0]}) — aman dari error Door di 4G/5G.`
-                    : '100% Mandiri tanpa website/login — teman dari luar Wi-Fi & luar negeri bisa langsung masuk. Bedrock berjalan via NetherNet WebRTC P2P.'
+                  ? tunnel?.directJavaEndpoint && javaEndpoint === tunnel.directJavaEndpoint
+                    ? hasBedrock4gReady
+                      ? `Mode 0-Relay Direct IPv4 aktif — tanpa website & tanpa relay perantara! Bedrock siap 4G/5G (${advertisedEndpoints[0]}). Untuk main di laptop/Wi-Fi ini, pakai tombol 0–1ms di bawah agar bebas hairpin lag.`
+                      : 'Mode 0-Relay Direct IPv4 aktif untuk Java/TLauncher/Rust; Bedrock via NetherNet Direct WebRTC P2P.'
+                    : hasBedrock4gReady
+                      ? `Java berjalan via AetherNet BBR QUIC anti-bufferbloat; Bedrock aktif dengan jalur UDP terverifikasi (${advertisedEndpoints[0]}) — aman dari error Door di 4G/5G.`
+                      : '100% Mandiri tanpa website/login — teman dari luar Wi-Fi & luar negeri bisa langsung masuk. Bedrock berjalan via NetherNet WebRTC P2P.'
                   : 'Alamat publik siap dibagikan ke teman lintas wilayah — tanpa VPN/Hamachi di HP maupun PC.'
                 : isLegacyPlayit && tunnel?.claimUrl
                   ? `Klik Claim Link di bawah untuk menghubungkan Playit.gg, atau pindah ke mode AetherNet Mandiri (tanpa website) di tab Network.`
-                  : `Mode AetherNet Mandiri (Zero-Website) akan otomatis mencari node QUIC tercepat + Direct WebRTC P2P saat server dinyalakan.`}
+                  : `Mode AetherNet Mandiri (Zero-Website) akan otomatis memilih jalur Direct 0-Relay atau BBR QUIC tercepat saat server dinyalakan.`}
             </p>
-            {/* Compact 1-click LAN & Direct IPv4/IPv6 helper pills */}
-            {(lanIp || tunnel?.directJavaEndpoint || tunnel?.directIpv6Endpoint) && (
-              <div className="pt-0.5 flex flex-wrap items-center gap-2 text-[11px] font-mono">
-                {lanIp && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void copyText('lan-java', `${lanIp}:${server.instance.network.javaPort}`)
-                    }
-                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#0E1014] hover:bg-white/[0.06] text-[#9CA3AF] hover:text-[#F3F4F6] border border-white/[0.07] transition-colors cursor-pointer"
-                    title="Salin alamat 1 Wi-Fi (LAN 1ms)"
-                  >
-                    <span>LAN 1 Wi-Fi: {lanIp}:{server.instance.network.javaPort}</span>
-                    {copiedKey === 'lan-java' ? (
-                      <Check className="h-3 w-3 text-emerald-400" />
-                    ) : (
-                      <Copy className="h-3 w-3" />
-                    )}
-                  </button>
+            {/* Compact 1-click Local (0ms), LAN (1ms) & Direct IPv4/IPv6 helper pills */}
+            <div className="pt-0.5 flex flex-wrap items-center gap-2 text-[11px] font-mono">
+              <button
+                type="button"
+                onClick={() =>
+                  void copyText('local-java', `localhost:${server.instance.network.javaPort}`)
+                }
+                className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-emerald-500/[0.08] hover:bg-emerald-500/15 text-emerald-300 border border-emerald-500/20 transition-colors cursor-pointer"
+                title="Gunakan ini saat main Java di laptop yang sama (0ms tanpa internet)"
+              >
+                <span>Laptop Ini (0ms): localhost:{server.instance.network.javaPort}</span>
+                {copiedKey === 'local-java' ? (
+                  <Check className="h-3 w-3 text-emerald-400" />
+                ) : (
+                  <Copy className="h-3 w-3" />
                 )}
-                {tunnel?.directJavaEndpoint && tunnel.directJavaEndpoint !== javaEndpoint && (
-                  <button
-                    type="button"
-                    onClick={() => void copyText('direct-v4', tunnel.directJavaEndpoint!)}
-                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-emerald-500/[0.08] hover:bg-emerald-500/15 text-emerald-300 border border-emerald-500/20 transition-colors cursor-pointer"
-                    title="Salin alamat Direct Public IPv4 (0 Relay)"
-                  >
-                    <span>Direct IPv4 (0-Relay): {tunnel.directJavaEndpoint}</span>
-                    {copiedKey === 'direct-v4' ? (
-                      <Check className="h-3 w-3 text-emerald-400" />
-                    ) : (
-                      <Copy className="h-3 w-3" />
-                    )}
-                  </button>
-                )}
-                {tunnel?.directIpv6Endpoint && (
-                  <button
-                    type="button"
-                    onClick={() => void copyText('direct-v6', tunnel.directIpv6Endpoint!)}
-                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#0E1014] hover:bg-white/[0.06] text-[#9CA3AF] hover:text-[#F3F4F6] border border-white/[0.07] transition-colors cursor-pointer"
-                    title="Salin alamat Direct Public IPv6 (0 Relay)"
-                  >
-                    <span>Direct IPv6</span>
-                    {copiedKey === 'direct-v6' ? (
-                      <Check className="h-3 w-3 text-emerald-400" />
-                    ) : (
-                      <Copy className="h-3 w-3" />
-                    )}
-                  </button>
-                )}
-              </div>
-            )}
+              </button>
+              {lanIp && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void copyText('lan-java', `${lanIp}:${server.instance.network.javaPort}`)
+                  }
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#0E1014] hover:bg-white/[0.06] text-[#9CA3AF] hover:text-[#F3F4F6] border border-white/[0.07] transition-colors cursor-pointer"
+                  title="Salin alamat Java 1 Wi-Fi (LAN 1ms)"
+                >
+                  <span>Java 1 Wi-Fi: {lanIp}:{server.instance.network.javaPort}</span>
+                  {copiedKey === 'lan-java' ? (
+                    <Check className="h-3 w-3 text-emerald-400" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                </button>
+              )}
+              {lanIp && server.instance.crossplay.enabled && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void copyText(
+                      'lan-bedrock',
+                      `${lanIp} (Port: ${server.instance.crossplay.bedrockPort})`,
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#0E1014] hover:bg-white/[0.06] text-[#9CA3AF] hover:text-[#F3F4F6] border border-white/[0.07] transition-colors cursor-pointer"
+                  title="Gunakan ini di HP/PC Bedrock yang berada di Wi-Fi yang sama (1ms tanpa lag)"
+                >
+                  <span>
+                    Bedrock 1 Wi-Fi: {lanIp} · UDP {server.instance.crossplay.bedrockPort}
+                  </span>
+                  {copiedKey === 'lan-bedrock' ? (
+                    <Check className="h-3 w-3 text-emerald-400" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                </button>
+              )}
+              {tunnel?.directJavaEndpoint && tunnel.directJavaEndpoint !== javaEndpoint && (
+                <button
+                  type="button"
+                  onClick={() => void copyText('direct-v4', tunnel.directJavaEndpoint!)}
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-emerald-500/[0.08] hover:bg-emerald-500/15 text-emerald-300 border border-emerald-500/20 transition-colors cursor-pointer"
+                  title="Salin alamat Direct Public IPv4 (0 Relay)"
+                >
+                  <span>Direct IPv4 (0-Relay): {tunnel.directJavaEndpoint}</span>
+                  {copiedKey === 'direct-v4' ? (
+                    <Check className="h-3 w-3 text-emerald-400" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                </button>
+              )}
+              {tunnel?.directIpv6Endpoint && (
+                <button
+                  type="button"
+                  onClick={() => void copyText('direct-v6', tunnel.directIpv6Endpoint!)}
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#0E1014] hover:bg-white/[0.06] text-[#9CA3AF] hover:text-[#F3F4F6] border border-white/[0.07] transition-colors cursor-pointer"
+                  title="Salin alamat Direct Public IPv6 (0 Relay)"
+                >
+                  <span>Direct IPv6</span>
+                  {copiedKey === 'direct-v6' ? (
+                    <Check className="h-3 w-3 text-emerald-400" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                </button>
+              )}
+            </div>
             {(isLegacyPlayit || isHybridBooster) && tunnel?.claimUrl && (
               <div className="pt-1 flex flex-wrap items-center gap-2">
                 <Button

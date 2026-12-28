@@ -416,6 +416,34 @@ impl AppService {
             let _ = repo.set_setting_json("migration.v8_aether_direct_default", "true");
         }
 
+        // One-time v1.0.11 anti-lag migration: tighten residential WAN packet compression (64B)
+        // and prevent existing servers from exceeding laptop anti-swap safe RAM bounds.
+        if repo
+            .get_setting_json("migration.v11_anti_lag_network_ram")?
+            .is_none()
+        {
+            let (_rec_mb, safe_max_mb) = hardware.recommended_ram_bounds_mb();
+            if let Ok(servers) = repo.list_servers() {
+                for mut srv in servers {
+                    let mut changed = false;
+                    if srv.crossplay.network_compression_threshold >= 128 {
+                        srv.crossplay.network_compression_threshold = 64;
+                        changed = true;
+                    }
+                    if srv.performance.max_ram_mb > safe_max_mb {
+                        srv.performance.max_ram_mb = safe_max_mb;
+                        srv.performance.min_ram_mb = srv.performance.min_ram_mb.min(safe_max_mb);
+                        changed = true;
+                    }
+                    if changed {
+                        srv.updated_at = Utc::now();
+                        let _ = repo.upsert_server(&srv);
+                    }
+                }
+            }
+            let _ = repo.set_setting_json("migration.v11_anti_lag_network_ram", "true");
+        }
+
         let svc = Arc::new(Self {
             app_data_dir,
             repo,

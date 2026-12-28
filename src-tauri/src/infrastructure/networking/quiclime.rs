@@ -211,10 +211,15 @@ fn build_quinn_client_config() -> DomainResult<ClientConfig> {
     if let Ok(idle) = IdleTimeout::try_from(Duration::from_secs(30)) {
         transport.max_idle_timeout(Some(idle));
     }
+    // BBR measures real bottleneck bandwidth & minimum RTT without ever filling ISP router buffers
+    // (eliminates residential Wi-Fi/IndiHome bufferbloat lag spikes caused by Cubic).
+    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     transport.initial_rtt(Duration::from_millis(35));
-    transport.stream_receive_window(VarInt::from_u32(4 * 1024 * 1024));
-    transport.receive_window(VarInt::from_u32(16 * 1024 * 1024));
-    transport.send_window(16 * 1024 * 1024);
+    // Tight game-latency flow-control windows (256 KiB stream / 512 KiB send / 1 MiB recv)
+    // prevent Paper chunk bursts from queuing megabytes ahead of interactive combat/movement packets.
+    transport.stream_receive_window(VarInt::from_u32(256 * 1024));
+    transport.receive_window(VarInt::from_u32(1024 * 1024));
+    transport.send_window(512 * 1024);
 
     client_cfg.transport_config(Arc::new(transport));
     Ok(client_cfg)
@@ -228,6 +233,22 @@ pub struct QuiclimeHandle {
 }
 
 impl QuiclimeHandle {
+    /// Returns a no-op stopped handle when 0-Relay Direct Public IPv4 is already confirmed active.
+    pub fn idle() -> Arc<Self> {
+        let (stop_tx, _stop_rx) = watch::channel(true);
+        Arc::new(Self {
+            stop_tx,
+            stopped: Arc::new(AtomicBool::new(true)),
+            latest: Arc::new(RwLock::new(QuiclimeUpdate {
+                active: false,
+                domain: None,
+                edge_label: None,
+                rtt_ms: None,
+                message: "Direct Public IPv4 aktif (0 Relay — QUIC relay tidak diperlukan)".to_string(),
+            })),
+        })
+    }
+
     pub async fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         let _ = self.stop_tx.send(true);
@@ -515,12 +536,15 @@ where
 }
 
 /// Proxies one incoming remote Minecraft player QUIC stream to `127.0.0.1:<local_java_port>`
-/// with `TCP_NODELAY = true` for minimal packet dispatch latency.
+/// with `TCP_NODELAY = true` and immediate 4 KiB chunk flushing so small interactive packets
+/// (movement, combat, keepalive) are never coalesced behind queued bulk chunks.
 async fn proxy_player_stream(
     mut quic_send: quinn::SendStream,
     mut quic_recv: quinn::RecvStream,
     local_java_port: u16,
 ) {
+    use tokio::io::AsyncReadExt;
+
     let Ok(tcp) = TcpStream::connect((Ipv4Addr::LOCALHOST, local_java_port)).await else {
         let _ = quic_send.finish();
         return;
@@ -529,11 +553,29 @@ async fn proxy_player_stream(
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
 
     let c2s = async {
-        let _ = tokio::io::copy(&mut quic_recv, &mut tcp_write).await;
+        let mut buf = [0u8; 4096];
+        while let Ok(Some(n)) = quic_recv.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            if tcp_write.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+            let _ = tcp_write.flush().await;
+        }
         let _ = tcp_write.shutdown().await;
     };
     let s2c = async {
-        let _ = tokio::io::copy(&mut tcp_read, &mut quic_send).await;
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = tcp_read.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            if quic_send.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+            let _ = quic_send.flush().await;
+        }
         let _ = quic_send.finish();
     };
 

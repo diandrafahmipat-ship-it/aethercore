@@ -133,17 +133,17 @@ impl AutonomousNetworkHandle {
             }
 
             if let Some(ip) = direct_usable_ipv4 {
-                guard.direct_java_endpoint = Some(format!("{ip}:{}", self.java_port));
-                if guard.java_endpoint.is_none() {
-                    guard.java_endpoint = Some(format!("{ip}:{}", self.java_port));
-                }
+                let direct_ep = format!("{ip}:{}", self.java_port);
+                guard.direct_java_endpoint = Some(direct_ep.clone());
+                // Verified 0-Relay Direct Public IPv4 ALWAYS takes priority over overseas QUIC relays
+                // to guarantee lowest possible latency and zero double-hop lag!
+                guard.java_endpoint = Some(direct_ep);
                 guard.active = true;
                 if let Some(mapper) = &report.mapper_used {
-                    if guard.relay_region.is_none() {
-                        guard.message = format!(
-                            "AetherNet Direct Public IPv4 aktif via {mapper} (0 Relay)"
-                        );
-                    }
+                    guard.relay_region = Some(format!("Direct IPv4 · {mapper} (0 Relay)"));
+                    guard.message = format!(
+                        "AetherNet Direct Public IPv4 aktif via {mapper} (0 Relay — latensi minimum)"
+                    );
                 }
             }
 
@@ -161,6 +161,11 @@ impl AutonomousNetworkHandle {
 
             guard.clone()
         };
+        // Stop background QUIC relay when 0-Relay Direct Public IPv4 is confirmed active so zero
+        // host uplink bandwidth or keepalive traffic is wasted.
+        if direct_usable_ipv4.is_some() {
+            self.quiclime.stop().await;
+        }
         (self.on_update)(snapshot);
     }
 
@@ -181,8 +186,9 @@ impl AutonomousNetworkHandle {
 }
 
 /// Starts the zero-website autonomous public networking stack for a Minecraft server.
-/// If `preflight_nat` was already executed before JVM boot (so UPnP mapped UDP `19232` before Geyser bound it),
-/// it hydrates immediately without re-running discovery and still keeps the 25-minute lease renewal alive.
+/// If `preflight_nat` already verified non-CGNAT Direct Public IPv4 via UPnP/NAT-PMP (`0 Relay`),
+/// Java connects directly at minimum latency without looping through an overseas QUIC relay.
+/// Otherwise (ISP CGNAT / unmapped router), starts the embedded BBR-tuned QUIClime edge automatically.
 #[allow(clippy::too_many_arguments)]
 pub fn start_autonomous_network<F>(
     server_id: String,
@@ -198,13 +204,25 @@ where
 {
     let webrtc_port = local_bedrock_port.map(compute_webrtc_port);
     let fw_warn = webrtc_port.and_then(detect_local_firewall_warning);
+    let preflight_direct_v4 = preflight_nat.as_ref().and_then(|r| {
+        if r.java_tcp_mapped && !r.is_cgnat {
+            r.stun_public_ip
+                .or(r.router_wan_ip)
+                .map(|ip| format!("{ip}:{local_java_port}"))
+        } else {
+            None
+        }
+    });
+    let preflight_mapper = preflight_nat
+        .as_ref()
+        .and_then(|r| r.mapper_used.clone());
 
     let initial = TunnelStatus {
         server_id: server_id.clone(),
         mode: NetworkMode::AetherDirect,
-        active: false,
+        active: preflight_direct_v4.is_some(),
         claim_url: None,
-        java_endpoint: None,
+        java_endpoint: preflight_direct_v4.clone(),
         bedrock_host: None,
         bedrock_port: local_bedrock_port,
         latency_ms: None,
@@ -215,12 +233,27 @@ where
         upnp_mapped: preflight_nat
             .as_ref()
             .is_some_and(|r| r.java_tcp_mapped || r.bedrock_udp_mapped || r.webrtc_udp_mapped),
-        message: "Mengaktifkan AetherNet Mandiri (UPnP/STUN + QUIC Edge tercepat)...".to_string(),
-        relay_region: None,
+        message: if let Some(ref mapper) = preflight_mapper {
+            if preflight_direct_v4.is_some() {
+                format!("AetherNet Direct Public IPv4 aktif via {mapper} (0 Relay — latensi minimum)")
+            } else {
+                "Mengaktifkan AetherNet Mandiri (BBR QUIC Edge tercepat)...".to_string()
+            }
+        } else {
+            "Mengaktifkan AetherNet Mandiri (UPnP/STUN + BBR QUIC Edge tercepat)...".to_string()
+        },
+        relay_region: if preflight_direct_v4.is_some() {
+            Some(format!(
+                "Direct IPv4 · {} (0 Relay)",
+                preflight_mapper.as_deref().unwrap_or("UPnP")
+            ))
+        } else {
+            None
+        },
         nat_type: preflight_nat
             .as_ref()
             .map(|r| r.nat_topology.display_label().to_string()),
-        direct_java_endpoint: None,
+        direct_java_endpoint: preflight_direct_v4.clone(),
         direct_ipv6_endpoint: preflight_nat
             .as_ref()
             .and_then(|r| r.global_ipv6)
@@ -248,35 +281,44 @@ where
     let stopped = Arc::new(AtomicBool::new(false));
     cb(initial);
 
-    // 1. Start embedded pure-Rust QUIClime ultra-low-latency Java/TLauncher/Rust edge immediately
-    let st_q = Arc::clone(&status);
-    let cb_q = Arc::clone(&cb);
-    let quiclime = start_quiclime_tunnel(http, local_java_port, move |upd| {
-        let st = Arc::clone(&st_q);
-        let cb_inner = Arc::clone(&cb_q);
-        tokio::spawn(async move {
-            let snapshot = {
-                let mut guard = st.write().await;
-                if let Some(domain) = upd.domain {
-                    guard.java_endpoint = Some(domain);
-                }
-                if let Some(edge) = upd.edge_label {
-                    guard.relay_region = Some(edge);
-                }
-                if let Some(rtt) = upd.rtt_ms {
-                    guard.latency_ms = Some(rtt);
-                }
-                if upd.active {
-                    guard.active = true;
-                    guard.message = upd.message;
-                } else if !guard.upnp_mapped {
-                    guard.message = upd.message;
-                }
-                guard.clone()
-            };
-            cb_inner(snapshot);
-        });
-    });
+    // 1. Start embedded pure-Rust BBR QUIClime edge ONLY when 0-Relay Direct Public IPv4 is not
+    // already confirmed — never overwrite verified Direct Public IPv4 with an overseas relay!
+    let quiclime = if preflight_direct_v4.is_some() {
+        QuiclimeHandle::idle()
+    } else {
+        let st_q = Arc::clone(&status);
+        let cb_q = Arc::clone(&cb);
+        start_quiclime_tunnel(http, local_java_port, move |upd| {
+            let st = Arc::clone(&st_q);
+            let cb_inner = Arc::clone(&cb_q);
+            tokio::spawn(async move {
+                let snapshot = {
+                    let mut guard = st.write().await;
+                    // Never overwrite a verified 0-Relay Direct Public IPv4 endpoint with a relay!
+                    if guard.direct_java_endpoint.is_some() {
+                        return;
+                    }
+                    if let Some(domain) = upd.domain {
+                        guard.java_endpoint = Some(domain);
+                    }
+                    if let Some(edge) = upd.edge_label {
+                        guard.relay_region = Some(edge);
+                    }
+                    if let Some(rtt) = upd.rtt_ms {
+                        guard.latency_ms = Some(rtt);
+                    }
+                    if upd.active {
+                        guard.active = true;
+                        guard.message = upd.message;
+                    } else if !guard.upnp_mapped {
+                        guard.message = upd.message;
+                    }
+                    guard.clone()
+                };
+                cb_inner(snapshot);
+            });
+        })
+    };
 
     let handle = Arc::new(AutonomousNetworkHandle {
         status,

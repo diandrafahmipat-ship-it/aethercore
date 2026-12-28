@@ -14,6 +14,7 @@ Manages lightweight global client state (server inventory, active selection, wor
 
 ## 4. Key Invariants & Edge Cases
 - Per-server console buffers are capped at `2500` lines in UI memory so 24/7 sessions never leak browser heap.
+- `pushConsoleLogBatch` ingests 60ms event batches from `src/hooks/useTauriEvents.ts` in a single state update so high-volume warning bursts never stutter the UI.
 - Switching `selectedServerId` automatically hydrates recent console logs and tunnel state for the newly selected server.
 
 ## 5. File Map

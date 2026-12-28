@@ -162,8 +162,21 @@ fn properties_and_paper_chunk_patcher_preserve_comments_and_scale_threads() {
     let perf = PerformanceConfig::default();
     let paper_yaml = patch_paper_global_yaml("", &perf, 12).expect("patch paper global");
     let parsed: serde_yaml::Value = serde_yaml::from_str(&paper_yaml).unwrap();
-    assert_eq!(parsed["chunk-system"]["worker-threads"].as_u64(), Some(6));
-    assert_eq!(parsed["chunk-system"]["io-threads"].as_u64(), Some(3));
+    assert_eq!(parsed["chunk-system"]["worker-threads"].as_u64(), Some(4));
+    assert_eq!(parsed["chunk-system"]["io-threads"].as_u64(), Some(2));
+    assert_eq!(
+        parsed["chunk-loading-basic"]["player-max-chunk-send-rate"].as_f64(),
+        Some(25.0)
+    );
+    assert_eq!(
+        parsed["chunk-loading-basic"]["player-max-chunk-generate-rate"].as_f64(),
+        Some(12.0)
+    );
+    assert_eq!(
+        parsed["chunk-loading-advanced"]["player-max-concurrent-chunk-generates"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(parsed["misc"]["compression-level"].as_u64(), Some(6));
 }
 
 #[test]
@@ -583,7 +596,7 @@ fn viaversion_and_viabackwards_crafting_crash_patchers_and_modrinth_release_pref
     );
     assert_eq!(
         paper["chunk-loading-basic"]["player-max-chunk-send-rate"].as_f64(),
-        Some(60.0)
+        Some(25.0)
     );
 
     // Modrinth MUST pick stable `release` over newer `beta` SNAPSHOT build
@@ -878,7 +891,7 @@ fn quiclime_wire_framing_and_geyser_nethernet_hybrid_tuning() {
         }
     );
 
-    // Geyser hybrid NXS + low-latency compression & MTU + non-Xbox login validation
+    // Geyser hybrid NXS + bandwidth-efficient compression & MTU + anti-timeout + zero-copy direct connection
     let cfg = CrossPlayConfig::default();
     let geyser_yaml = patch_geyser_yaml("", &cfg, 25565, true).unwrap();
     let gy: serde_yaml::Value = serde_yaml::from_str(&geyser_yaml).unwrap();
@@ -888,17 +901,27 @@ fn quiclime_wire_framing_and_geyser_nethernet_hybrid_tuning() {
         gy["bedrock"]["signaling"]["nxs"]["endpoint"].as_str(),
         Some("https://agent.warden.cloud")
     );
-    assert_eq!(gy["advanced"]["bedrock"]["compression-level"].as_i64(), Some(2));
+    assert_eq!(gy["gameplay"]["forward-player-ping"].as_bool(), Some(false));
+    assert_eq!(gy["gameplay"]["max-visible-custom-skulls"].as_i64(), Some(32));
+    assert_eq!(gy["advanced"]["cache-images"].as_i64(), Some(7));
+    assert_eq!(gy["advanced"]["java"]["use-direct-connection"].as_bool(), Some(true));
+    assert_eq!(gy["advanced"]["java"]["disable-compression"].as_bool(), Some(true));
+    assert_eq!(gy["advanced"]["bedrock"]["compression-level"].as_i64(), Some(6));
     assert_eq!(gy["advanced"]["bedrock"]["mtu"].as_i64(), Some(1350));
     assert_eq!(
         gy["advanced"]["bedrock"]["validate-bedrock-login"].as_bool(),
         Some(false)
     );
     assert_eq!(gy["advanced"]["nxs"]["assisted-joins"].as_bool(), Some(true));
+    assert_eq!(gy["advanced"]["nxs"]["deregister-on-shutdown"].as_bool(), Some(false));
 
-    // JVM flags include tolerant 60s Paper keepalive
+    // JVM flags include tolerant 60s Paper keepalive & anti-swap Generational ZGC flags (no AlwaysPreTouch)
     let flags = build_jvm_flags(&PerformanceConfig::default(), 25, 8192).unwrap();
     assert!(flags.iter().any(|f| f == "-Dpaper.playerconnection.keepalive=60"));
+    assert!(flags.iter().any(|f| f.starts_with("-XX:SoftMaxHeapSize=")));
+    assert!(flags.iter().any(|f| f == "-XX:+ZUncommit"));
+    assert!(flags.iter().any(|f| f == "-XX:ZUncommitDelay=30"));
+    assert!(!flags.iter().any(|f| f == "-XX:+AlwaysPreTouch"));
 
     // Log parser captures Geyser external NetherNet Warden registration URL cleanly
     let sig = parse_log_signal(
@@ -913,6 +936,45 @@ fn quiclime_wire_framing_and_geyser_nethernet_hybrid_tuning() {
             port: 443,
         })
     );
+}
+
+#[tokio::test]
+async fn autonomous_network_prioritizes_zero_relay_direct_public_ipv4_over_quic_relay() {
+    use std::net::Ipv4Addr;
+    use aethercore_lib::infrastructure::networking::autonomous::start_autonomous_network;
+    use aethercore_lib::infrastructure::networking::nat::{DirectNetworkReport, NatTopology};
+    use aethercore_lib::infrastructure::providers::http::HttpClient;
+
+    let report = DirectNetworkReport {
+        stun_public_ip: Some(Ipv4Addr::new(36, 75, 43, 80)),
+        router_wan_ip: Some(Ipv4Addr::new(36, 75, 43, 80)),
+        global_ipv6: None,
+        nat_topology: NatTopology::DirectPublic,
+        mapper_used: Some("UPnP IGD".into()),
+        java_tcp_mapped: true,
+        bedrock_udp_mapped: true,
+        bedrock_tcp_mapped: true,
+        webrtc_udp_mapped: true,
+        is_cgnat: false,
+    };
+
+    let http = HttpClient::new().unwrap();
+    let handle = start_autonomous_network(
+        "srv-direct".into(),
+        http,
+        25566,
+        Some(19133),
+        Some(report),
+        vec!["36.75.43.80:19233".into()],
+        |_| {},
+    );
+
+    let snap = handle.status.read().await.clone();
+    assert!(snap.active);
+    assert_eq!(snap.java_endpoint.as_deref(), Some("36.75.43.80:25566"));
+    assert_eq!(snap.direct_java_endpoint.as_deref(), Some("36.75.43.80:25566"));
+    assert!(snap.relay_region.as_deref().unwrap_or("").contains("0 Relay"));
+    handle.stop().await;
 }
 
 #[test]
@@ -936,12 +998,12 @@ fn app_service_migrates_legacy_playit_servers_to_aether_direct_once() {
     repo.upsert_server(&legacy).unwrap();
     drop(repo);
 
-    // First AppService::initialize migrates PlayitTunnel -> AetherDirect + WAN anti-lag defaults
+    // First AppService::initialize migrates PlayitTunnel -> AetherDirect + v1.0.11 WAN anti-lag defaults
     let svc = AppService::initialize(dir.path().to_path_buf(), Arc::new(NoopEventSink)).unwrap();
     let migrated = svc.repo.get_server(&legacy.id).unwrap().unwrap();
     assert_eq!(migrated.network.mode, NetworkMode::AetherDirect);
     assert_eq!(migrated.performance.view_distance, 10);
-    assert_eq!(migrated.crossplay.network_compression_threshold, 128);
+    assert_eq!(migrated.crossplay.network_compression_threshold, 64);
 
     // If user later explicitly opts back into PlayitTunnel, subsequent startups MUST respect it
     let mut opted_back = migrated;

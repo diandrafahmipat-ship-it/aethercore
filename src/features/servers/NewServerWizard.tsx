@@ -78,15 +78,15 @@ export function NewServerWizard() {
     onlineMode: false,
     allowCrackedBedrock: true,
     enforceSecureProfile: false,
-    networkCompressionThreshold: 128,
+    networkCompressionThreshold: 64,
   });
 
   const [safeMaxRam, setSafeMaxRam] = useState(8192);
   const [maxRamMb, setMaxRamMb] = useState(4096);
   const [minRamMb, setMinRamMb] = useState(2048);
   const [jvmPreset, setJvmPreset] = useState<JvmPreset>('low-latency-zgc');
-  const [viewDistance, setViewDistance] = useState(10);
-  const [simDistance, setSimDistance] = useState(6);
+  const [viewDistance, setViewDistance] = useState(8);
+  const [simDistance, setSimDistance] = useState(5);
   const [acceptEula, setAcceptEula] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [portStatusNote, setPortStatusNote] = useState<{

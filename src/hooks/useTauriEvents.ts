@@ -20,13 +20,37 @@ export function useTauriEvents(): void {
 
     let cancelled = false;
     const unlisteners: UnlistenFn[] = [];
+    let pendingLogs: ConsoleLogLine[] = [];
+    let flushTimer: number | null = null;
+
+    const flushPendingLogs = () => {
+      flushTimer = null;
+      if (pendingLogs.length === 0) return;
+      const batch = pendingLogs;
+      pendingLogs = [];
+      useStudioStore.getState().pushConsoleLogBatch(batch);
+    };
+
+    const enqueueConsoleLog = (line: ConsoleLogLine) => {
+      pendingLogs.push(line);
+      if (pendingLogs.length >= 120) {
+        if (flushTimer !== null) {
+          window.clearTimeout(flushTimer);
+        }
+        flushPendingLogs();
+        return;
+      }
+      if (flushTimer === null) {
+        flushTimer = window.setTimeout(flushPendingLogs, 60);
+      }
+    };
 
     const setup = async () => {
       const store = useStudioStore.getState();
 
       const subs = await Promise.all([
         listen<ConsoleLogLine>('aethercore://console-log', (e) => {
-          store.pushConsoleLog(e.payload);
+          enqueueConsoleLog(e.payload);
         }),
         listen<ServerStatusEvent>('aethercore://server-status', (e) => {
           store.applyServerStatus(e.payload.serverId, e.payload.status);
@@ -69,6 +93,11 @@ export function useTauriEvents(): void {
 
     return () => {
       cancelled = true;
+      if (flushTimer !== null) {
+        window.clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      pendingLogs = [];
       unlisteners.forEach((u) => u());
     };
   }, []);

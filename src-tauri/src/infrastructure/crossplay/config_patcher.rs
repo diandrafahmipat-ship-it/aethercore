@@ -114,7 +114,7 @@ pub fn sync_server_properties(server: &ServerInstance) -> DomainResult<()> {
     updates.insert("enable-status".into(), "true".into());
     updates.insert("sync-chunk-writes".into(), "false".into());
     updates.insert("use-native-transport".into(), "true".into());
-    updates.insert("entity-broadcast-range-percentage".into(), "85".into());
+    updates.insert("entity-broadcast-range-percentage".into(), "75".into());
 
     let patched = patch_properties_content(&existing, &updates);
     std::fs::write(&props_path, patched)?;
@@ -335,24 +335,51 @@ pub fn patch_geyser_yaml_with_advertise(
     // gameplay section
     {
         let gameplay = get_or_insert_mapping(root_map, "gameplay");
+        // Official Geyser docs explicitly warn `forward-player-ping: true` causes Bedrock players
+        // to time out more easily over WAN/mobile links — keep `false` for rock-solid sessions!
         gameplay.insert(
             Value::String("forward-player-ping".into()),
-            Value::Bool(true),
+            Value::Bool(false),
         );
         gameplay.insert(
             Value::String("above-bedrock-nether-building".into()),
             Value::Bool(true),
         );
+        gameplay.insert(
+            Value::String("max-visible-custom-skulls".into()),
+            Value::Number(serde_yaml::Number::from(32)),
+        );
     }
 
-    // advanced low-latency & anti-disconnect tuning for Bedrock WAN / PPPoE / WebRTC
+    // advanced low-latency & bandwidth-efficient tuning for Bedrock WAN / PPPoE / WebRTC
     {
         let advanced = get_or_insert_mapping(root_map, "advanced");
+        // Cache player skins to disk for 7 days so Geyser doesn't hammer home uplink downloading skins
+        advanced.insert(
+            Value::String("cache-images".into()),
+            Value::Number(serde_yaml::Number::from(7)),
+        );
+
+        // Zero-copy in-memory LocalChannel between Geyser & Paper (eliminates loopback TCP overhead
+        // and redundant internal compression when running as a Spigot/Paper plugin)
+        if is_plugin_platform {
+            let adv_java = get_or_insert_mapping(advanced, "java");
+            adv_java.insert(
+                Value::String("use-direct-connection".into()),
+                Value::Bool(true),
+            );
+            adv_java.insert(
+                Value::String("disable-compression".into()),
+                Value::Bool(true),
+            );
+        }
+
         let adv_bedrock = get_or_insert_mapping(advanced, "bedrock");
-        // Lower compression level (2 vs default 6) slashes Bedrock encode/decode CPU latency
+        // Compression level 6 (Geyser official default) slashes Bedrock chunk UDP bandwidth by ~40%
+        // compared to level 2, preventing home Wi-Fi/4G upload saturation and WebRTC retransmits.
         adv_bedrock.insert(
             Value::String("compression-level".into()),
-            Value::Number(serde_yaml::Number::from(2)),
+            Value::Number(serde_yaml::Number::from(6)),
         );
         // 1350-byte MTU avoids UDP packet fragmentation drops over PPPoE (1492) & CGNAT links
         adv_bedrock.insert(
@@ -369,9 +396,11 @@ pub fn patch_geyser_yaml_with_advertise(
         let adv_nxs = get_or_insert_mapping(advanced, "nxs");
         adv_nxs.insert(Value::String("assisted-joins".into()), Value::Bool(true));
         adv_nxs.insert(Value::String("connection-checks".into()), Value::Bool(true));
+        // Keep `deregister-on-shutdown: false` so the server's `*.wdn.gg` Bedrock hostname stays
+        // persistent across restarts (per GeyserConfig.java official recommendation).
         adv_nxs.insert(
             Value::String("deregister-on-shutdown".into()),
-            Value::Bool(true),
+            Value::Bool(false),
         );
     }
 
@@ -515,9 +544,10 @@ pub fn patch_viabackwards_yaml(existing_yaml: &str) -> DomainResult<String> {
         .map_err(|e| DomainError::Config(format!("Serialize ViaBackwards config.yml failed: {e}")))
 }
 
-/// Tunes `config/paper-global.yml` chunk-system thread counts based on CPU cores for
-/// lag-free distant-coordinate rendering (Player A & Player B far apart) and relaxes
-/// packet-limiter so rapid drag-crafting / recipe-book / Bedrock bursts never kick players.
+/// Tunes `config/paper-global.yml` chunk-system thread counts and residential-bandwidth
+/// chunk streaming (`player-max-chunk-send-rate: 25.0`, `compression-level: 6`, bounded
+/// chunk generation) so home Wi-Fi/ISP upload links never hit bufferbloat spikes while
+/// keeping distant-coordinate rendering smooth for both Java and Bedrock players.
 pub fn patch_paper_global_yaml(
     existing_yaml: &str,
     perf: &PerformanceConfig,
@@ -532,12 +562,14 @@ pub fn patch_paper_global_yaml(
 
     let root_map = ensure_yaml_mapping(&mut root);
     {
+        // Leave headroom for Netty I/O threads, main tick thread, and host Minecraft client
+        // on laptops (avoid saturating every logical core with chunk workers).
         let chunk_sys = get_or_insert_mapping(root_map, "chunk-system");
         let worker_threads = perf
             .async_chunk_threads
             .map(usize::from)
-            .unwrap_or_else(|| (cpu_cores / 2).clamp(2, 8));
-        let io_threads = (worker_threads / 2).clamp(1, 4);
+            .unwrap_or_else(|| (cpu_cores / 3).clamp(2, 4));
+        let io_threads = (worker_threads / 2).clamp(1, 2);
 
         chunk_sys.insert(
             Value::String("io-threads".into()),
@@ -550,20 +582,48 @@ pub fn patch_paper_global_yaml(
     }
 
     {
-        // Smooth chunk streaming prevents login/teleport upload bursts from saturating home
-        // Wi-Fi / ISP links (bufferbloat -> 2000ms+ ping spikes -> Timed out disconnects).
+        // Paced chunk streaming prevents login/teleport upload bursts from saturating home
+        // Wi-Fi / residential ISP uplinks (25 chunks/sec ~= 6-8 Mbps max burst vs 25+ Mbps at 60).
         let chunk_load = get_or_insert_mapping(root_map, "chunk-loading-basic");
+        chunk_load.remove(Value::String("player-max-concurrent-chunk-generates".into()));
         chunk_load.insert(
             Value::String("player-max-chunk-send-rate".into()),
-            Value::Number(serde_yaml::Number::from(60.0)),
+            Value::Number(serde_yaml::Number::from(25.0)),
         );
         chunk_load.insert(
             Value::String("player-max-chunk-load-rate".into()),
-            Value::Number(serde_yaml::Number::from(100.0)),
+            Value::Number(serde_yaml::Number::from(60.0)),
         );
         chunk_load.insert(
-            Value::String("player-max-concurrent-chunk-generates".into()),
+            Value::String("player-max-chunk-generate-rate".into()),
+            Value::Number(serde_yaml::Number::from(12.0)),
+        );
+    }
+
+    {
+        // Official Paper `chunk-loading-advanced` keys prevent concurrent chunk generation from
+        // starving Netty packet I/O on laptops.
+        let chunk_adv = get_or_insert_mapping(root_map, "chunk-loading-advanced");
+        chunk_adv.insert(
+            Value::String("auto-config-send-distance".into()),
+            Value::Bool(true),
+        );
+        chunk_adv.insert(
+            Value::String("player-max-concurrent-chunk-loads".into()),
             Value::Number(serde_yaml::Number::from(2)),
+        );
+        chunk_adv.insert(
+            Value::String("player-max-concurrent-chunk-generates".into()),
+            Value::Number(serde_yaml::Number::from(1)),
+        );
+    }
+
+    {
+        // Paper native `libdeflate` level 6 shrinks WAN/Bedrock chunk packets dramatically at minimal CPU.
+        let misc = get_or_insert_mapping(root_map, "misc");
+        misc.insert(
+            Value::String("compression-level".into()),
+            Value::Number(serde_yaml::Number::from(6)),
         );
     }
 
@@ -595,19 +655,27 @@ pub fn patch_paper_world_defaults_yaml(existing_yaml: &str) -> DomainResult<Stri
     };
 
     let root_map = ensure_yaml_mapping(&mut root);
-    let chunks = get_or_insert_mapping(root_map, "chunks");
-    chunks.insert(
-        Value::String("prevent-moving-into-unloaded-chunks".into()),
-        Value::Bool(true),
-    );
-    chunks.insert(
-        Value::String("delay-chunk-unloads-by".into()),
-        Value::String("10s".into()),
-    );
-    chunks.insert(
-        Value::String("max-auto-save-chunks-per-tick".into()),
-        Value::Number(serde_yaml::Number::from(8)),
-    );
+    {
+        let chunks = get_or_insert_mapping(root_map, "chunks");
+        chunks.insert(
+            Value::String("prevent-moving-into-unloaded-chunks".into()),
+            Value::Bool(true),
+        );
+        chunks.insert(
+            Value::String("delay-chunk-unloads-by".into()),
+            Value::String("10s".into()),
+        );
+        chunks.insert(
+            Value::String("max-auto-save-chunks-per-tick".into()),
+            Value::Number(serde_yaml::Number::from(6)),
+        );
+    }
+    {
+        let entities = get_or_insert_mapping(root_map, "entities");
+        let spawning = get_or_insert_mapping(entities, "spawning");
+        let alt_item = get_or_insert_mapping(spawning, "alt-item-despawn-rate");
+        alt_item.insert(Value::String("enabled".into()), Value::Bool(true));
+    }
 
     serde_yaml::to_string(&root).map_err(|e| {
         DomainError::Config(format!("Serialize paper-world-defaults.yml failed: {e}"))

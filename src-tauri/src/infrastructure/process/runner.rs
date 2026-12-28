@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -235,6 +235,67 @@ pub async fn spawn_jvm_server(
     let fatal_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let log_file_path = server_dir.join("logs").join("aethercore-console.log");
 
+    // Dedicated persistent buffered log file writer (avoids mkdir+stat+open+close on every line
+    // during chunk/entity warning bursts such as Forge-imported worlds).
+    let (file_log_tx, mut file_log_rx) = mpsc::channel::<String>(2048);
+    {
+        let writer_path = log_file_path.clone();
+        tokio::spawn(async move {
+            if let Some(parent) = writer_path.parent() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+            let mut writer: Option<tokio::io::BufWriter<tokio::fs::File>> = None;
+            let mut written_lines: u32 = 0;
+            let mut flush_tick = tokio::time::interval(Duration::from_millis(200));
+            flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            loop {
+                tokio::select! {
+                    maybe_line = file_log_rx.recv() => {
+                        let Some(formatted_line) = maybe_line else {
+                            if let Some(ref mut w) = writer {
+                                let _ = w.flush().await;
+                            }
+                            break;
+                        };
+                        if writer.is_none() || written_lines % 256 == 0 {
+                            if let Ok(meta) = tokio::fs::metadata(&writer_path).await {
+                                if meta.len() >= LOG_ROTATE_BYTES {
+                                    if let Some(mut old_w) = writer.take() {
+                                        let _ = old_w.flush().await;
+                                    }
+                                    let ts = Utc::now().format("%Y%m%d-%H%M%S");
+                                    let archive = writer_path
+                                        .with_file_name(format!("aethercore-console-{ts}.log"));
+                                    let _ = tokio::fs::rename(&writer_path, archive).await;
+                                }
+                            }
+                            if writer.is_none() {
+                                if let Ok(file) = tokio::fs::OpenOptions::new()
+                                    .create(true)
+                                    .append(true)
+                                    .open(&writer_path)
+                                    .await
+                                {
+                                    writer = Some(tokio::io::BufWriter::with_capacity(16 * 1024, file));
+                                }
+                            }
+                        }
+                        if let Some(ref mut w) = writer {
+                            let _ = w.write_all(formatted_line.as_bytes()).await;
+                            written_lines = written_lines.wrapping_add(1);
+                        }
+                    }
+                    _ = flush_tick.tick() => {
+                        if let Some(ref mut w) = writer {
+                            let _ = w.flush().await;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     // Stdout reader
     {
         let handle_c = Arc::clone(&handle);
@@ -242,7 +303,7 @@ pub async fn spawn_jvm_server(
         let observer_c = Arc::clone(&observer);
         let prefix_c = floodgate_prefix.clone();
         let fatal_c = Arc::clone(&fatal_reason);
-        let log_path_c = log_file_path.clone();
+        let log_tx_c = file_log_tx.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = reader.next_line().await {
@@ -252,7 +313,7 @@ pub async fn spawn_jvm_server(
                     &observer_c,
                     &prefix_c,
                     &fatal_c,
-                    &log_path_c,
+                    &log_tx_c,
                     line,
                     false,
                 )
@@ -268,7 +329,7 @@ pub async fn spawn_jvm_server(
         let observer_c = Arc::clone(&observer);
         let prefix_c = floodgate_prefix;
         let fatal_c = Arc::clone(&fatal_reason);
-        let log_path_c = log_file_path;
+        let log_tx_c = file_log_tx;
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = reader.next_line().await {
@@ -278,7 +339,7 @@ pub async fn spawn_jvm_server(
                     &observer_c,
                     &prefix_c,
                     &fatal_c,
-                    &log_path_c,
+                    &log_tx_c,
                     line,
                     true,
                 )
@@ -304,7 +365,7 @@ pub async fn spawn_jvm_server(
             let manual = handle_c.manual_stop_requested.load(Ordering::SeqCst);
             let fatal = fatal_c.lock().await.clone();
 
-            let next_status = if manual || code == Some(0) {
+            let next_status = if manual || (code == Some(0) && fatal.is_none()) {
                 ServerStatus::Offline
             } else {
                 ServerStatus::Crashed
@@ -326,7 +387,7 @@ async fn process_output_line(
     observer: &Arc<dyn RunnerObserver>,
     floodgate_prefix: &str,
     fatal_reason: &Arc<Mutex<Option<String>>>,
-    log_file_path: &Path,
+    file_log_tx: &mpsc::Sender<String>,
     raw_line: String,
     is_stderr: bool,
 ) {
@@ -342,7 +403,8 @@ async fn process_output_line(
         detect_log_level(&clean)
     };
 
-    append_rotated_log(log_file_path, &clean).await;
+    // Non-blocking enqueue to buffered disk writer (drops gracefully only if disk completely stalls)
+    let _ = file_log_tx.try_send(format!("[{}] {}\n", Utc::now().to_rfc3339(), clean));
     let entry = log_store.push(&handle.server_id, level, raw_line).await;
     observer.on_log(entry);
 
@@ -401,29 +463,6 @@ async fn process_output_line(
                 *fatal_reason.lock().await = Some(msg);
             }
         }
-    }
-}
-
-async fn append_rotated_log(log_path: &Path, clean_line: &str) {
-    if let Some(parent) = log_path.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
-    }
-    if let Ok(meta) = tokio::fs::metadata(log_path).await {
-        if meta.len() >= LOG_ROTATE_BYTES {
-            let ts = Utc::now().format("%Y%m%d-%H%M%S");
-            let archive = log_path.with_file_name(format!("aethercore-console-{ts}.log"));
-            let _ = tokio::fs::rename(log_path, archive).await;
-        }
-    }
-    if let Ok(mut file) = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)
-        .await
-    {
-        let _ = file
-            .write_all(format!("[{}] {}\n", Utc::now().to_rfc3339(), clean_line).as_bytes())
-            .await;
     }
 }
 

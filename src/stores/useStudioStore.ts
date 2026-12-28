@@ -60,6 +60,7 @@ interface StudioState {
 
   // Live Event Reducers
   pushConsoleLog: (line: ConsoleLogLine) => void;
+  pushConsoleLogBatch: (lines: ConsoleLogLine[]) => void;
   applyServerStatus: (serverId: string, status: ServerStatus) => void;
   setHostTelemetry: (telemetry: HostTelemetry) => void;
   applyServerMetrics: (metrics: ServerMetrics) => void;
@@ -204,6 +205,31 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         consoleLogs: { ...state.consoleLogs, [line.serverId]: next },
       };
     }),
+
+  pushConsoleLogBatch: (lines) => {
+    if (lines.length === 0) return;
+    set((state) => {
+      const grouped = new Map<string, ConsoleLogLine[]>();
+      for (const line of lines) {
+        const arr = grouped.get(line.serverId);
+        if (arr) {
+          arr.push(line);
+        } else {
+          grouped.set(line.serverId, [line]);
+        }
+      }
+      const nextMap = { ...state.consoleLogs };
+      for (const [serverId, incoming] of grouped.entries()) {
+        const existing = nextMap[serverId] ?? [];
+        const merged =
+          existing.length + incoming.length > MAX_UI_LOG_LINES
+            ? [...existing, ...incoming].slice(-MAX_UI_LOG_LINES)
+            : [...existing, ...incoming];
+        nextMap[serverId] = merged;
+      }
+      return { consoleLogs: nextMap };
+    });
+  },
 
   applyServerStatus: (serverId, status) => {
     const prev = get().servers.find((s) => s.instance.id === serverId)?.status;

@@ -139,7 +139,7 @@ impl HardwareMonitor {
         (0.0, 0)
     }
 
-    /// Computes safe recommended RAM bounds for a laptop/desktop so the OS never freezes.
+    /// Computes safe recommended RAM bounds for a laptop/desktop so the OS + local Minecraft client never swap-thrash.
     pub fn recommended_ram_bounds_mb(&self) -> (u32, u32) {
         let total_mb = if let Ok(mut sys) = self.system.lock() {
             sys.refresh_memory();
@@ -148,10 +148,15 @@ impl HardwareMonitor {
             8192
         };
 
-        // Leave at least 25% or 2.5GB for OS + desktop environment
-        let reserve = (total_mb / 4).max(2560);
-        let safe_max = total_mb.saturating_sub(reserve).clamp(1024, 32768);
-        let recommended = (safe_max / 2).clamp(2048, 8192).min(safe_max);
+        // On <=20 GB laptops where users often host AND play Minecraft simultaneously, reserve at least
+        // 35% or 4 GB for OS + desktop + client so Generational ZGC never hits swap.
+        let reserve = if total_mb <= 20480 {
+            ((total_mb * 35) / 100).max(4096)
+        } else {
+            (total_mb / 4).max(4096)
+        };
+        let safe_max = total_mb.saturating_sub(reserve).clamp(1024, 24576);
+        let recommended = (safe_max / 2).clamp(2048, 6144).min(safe_max);
         (recommended, safe_max)
     }
 }

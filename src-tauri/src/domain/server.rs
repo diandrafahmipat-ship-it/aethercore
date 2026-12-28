@@ -136,7 +136,7 @@ impl Default for CrossPlayConfig {
             online_mode: false,
             allow_cracked_bedrock: true,
             enforce_secure_profile: false,
-            network_compression_threshold: 128,
+            network_compression_threshold: 64,
         }
     }
 }
@@ -159,8 +159,8 @@ impl Default for PerformanceConfig {
             min_ram_mb: 2048,
             max_ram_mb: 4096,
             jvm_preset: JvmPreset::LowLatencyZgc,
-            view_distance: 10,
-            simulation_distance: 6,
+            view_distance: 8,
+            simulation_distance: 5,
             async_chunk_threads: None,
             custom_jvm_args: Vec::new(),
         }

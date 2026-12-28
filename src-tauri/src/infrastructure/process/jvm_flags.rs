@@ -23,12 +23,18 @@ pub fn build_jvm_flags(
 
     match perf.jvm_preset {
         JvmPreset::LowLatencyZgc => {
+            // Keep physical RAM lean when hosting + playing on the same laptop:
+            // SoftMaxHeapSize (~75% of Xmx) + ZUncommit prevents ZGC from hoarding RAM and
+            // triggering catastrophic Linux/Windows swap pauses (2,000–15,000ms freezes).
+            let soft_max_mb = ((clamped_max * 3) / 4).max(clamped_min).min(clamped_max);
             if java_major_version >= 24 {
                 // JDK 24/25+ (JEP 490): Generational ZGC is the only ZGC mode;
                 // passing -XX:+ZGenerational is deprecated/removed.
                 args.extend([
                     "-XX:+UseZGC".to_string(),
-                    "-XX:+AlwaysPreTouch".to_string(),
+                    format!("-XX:SoftMaxHeapSize={soft_max_mb}M"),
+                    "-XX:+ZUncommit".to_string(),
+                    "-XX:ZUncommitDelay=30".to_string(),
                     "-XX:+DisableExplicitGC".to_string(),
                     "-XX:+PerfDisableSharedMem".to_string(),
                 ]);
@@ -36,7 +42,9 @@ pub fn build_jvm_flags(
                 args.extend([
                     "-XX:+UseZGC".to_string(),
                     "-XX:+ZGenerational".to_string(),
-                    "-XX:+AlwaysPreTouch".to_string(),
+                    format!("-XX:SoftMaxHeapSize={soft_max_mb}M"),
+                    "-XX:+ZUncommit".to_string(),
+                    "-XX:ZUncommitDelay=30".to_string(),
                     "-XX:+DisableExplicitGC".to_string(),
                     "-XX:+PerfDisableSharedMem".to_string(),
                 ]);

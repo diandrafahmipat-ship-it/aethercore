@@ -17,8 +17,9 @@ Delivers **100% autonomous, zero-website, ultra-low-latency global connectivity*
 
 ## 4. Key Invariants & Edge Cases
 - Zero `.unwrap()` / `.expect()` across all network packet parsers (STUN, NAT-PMP, QUIClime control frames).
+- **0-Relay Direct Priority:** When `discover_and_map_direct` verifies non-CGNAT `DirectPublic` IPv4 via UPnP/NAT-PMP, `start_autonomous_network` keeps `<public_ip>:<java_port>` as primary `java_endpoint` and never lets an overseas QUIC relay overwrite it (`QuiclimeHandle::idle()`).
 - **Pre-Flight Before JVM Boot:** `discover_and_map_direct` runs synchronously (5s cap) before `Geyser/config.yml` is written so UPnP/NAT-PMP maps WebRTC UDP (`19232`) before Geyser binds it, and `advertise-addresses` is only written when backed by a non-CGNAT mapped IP or explicit UDP relay (never breaking STUN fallback behind CGNAT).
-- `quiclime` uses `TCP_NODELAY = true` on local sockets, 5s QUIC keepalive, 4 MiB/16 MiB flow-control windows, and automatic exponential backoff reconnect so home Wi-Fi blips never stall the tunnel.
+- **Zero-Bufferbloat QUIClime (CGNAT Fallback):** Uses Google **BBR** congestion control (`quinn::congestion::BbrConfig`), tight game-latency flow-control windows (`256 KiB` stream / `512 KiB` send / `1 MiB` receive), `TCP_NODELAY = true`, immediate-flush 4 KiB bidirectional forwarding, 5s QUIC keepalive, and automatic exponential backoff reconnect.
 - UPnP and NAT-PMP leases renew every 25 minutes automatically and unmap cleanly on `stop()`.
 
 ## 5. File Map

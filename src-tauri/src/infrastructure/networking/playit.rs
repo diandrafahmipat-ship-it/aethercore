@@ -677,7 +677,7 @@ async fn run_playit_claim_flow<F>(
             .json(&ClaimSetupReq {
                 code: claim_code.clone(),
                 agent_type: "assignable",
-                version: "aethercore 1.0.10",
+                version: "aethercore 1.0.11",
             })
             .send()
             .await;
