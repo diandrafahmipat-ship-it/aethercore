@@ -268,6 +268,8 @@ pub fn parse_log_signal(
         || clean_line.contains("Unrecognized VM option")
         || clean_line.contains("FAILED TO BIND TO PORT")
         || clean_line.contains("Perhaps a server is already running on that port")
+        || clean_line.contains("Failed to load datapacks, can't proceed with server load")
+        || clean_line.contains("Registry loading errors:")
     {
         return Some(ParsedLogSignal::FatalCrash(clean_line.to_string()));
     }
@@ -283,6 +285,8 @@ pub fn is_deterministic_startup_error(reason: &str) -> bool {
         || reason.contains("Unrecognized VM option")
         || reason.contains("FAILED TO BIND TO PORT")
         || reason.contains("Perhaps a server is already running on that port")
+        || reason.contains("Failed to load datapacks, can't proceed with server load")
+        || reason.contains("Registry loading errors:")
 }
 
 /// Extracts the required Java major version from a server startup error message

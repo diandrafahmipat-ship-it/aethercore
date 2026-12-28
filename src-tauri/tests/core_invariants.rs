@@ -1176,3 +1176,213 @@ fn geyser_advertise_addresses_nat_policy_nxs_warning_and_bedrock_booster_selecto
         Some("147.185.221.25:51234")
     );
 }
+
+#[test]
+fn mc26_datapack_healer_upgrades_worldpainter_zip_and_preserves_custom_height() {
+    use std::fs::File;
+    use std::io::{Read, Write};
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+    use aethercore_lib::infrastructure::crossplay::datapack_healer::{
+        heal_world_datapacks_for_mc26, is_mc26_3_or_newer, requires_mc26_dimension_type_schema,
+        upgrade_dimension_type_json_for_mc26,
+    };
+    use aethercore_lib::infrastructure::telemetry::log_parser::{
+        is_deterministic_startup_error, parse_log_signal, ParsedLogSignal,
+    };
+
+    assert!(requires_mc26_dimension_type_schema("26.1"));
+    assert!(requires_mc26_dimension_type_schema("26.3"));
+    assert!(requires_mc26_dimension_type_schema("26.4.1"));
+    assert!(!requires_mc26_dimension_type_schema("1.21.11"));
+    assert!(!requires_mc26_dimension_type_schema("1.20.4"));
+
+    assert!(!is_mc26_3_or_newer("26.1"));
+    assert!(!is_mc26_3_or_newer("26.2"));
+    assert!(is_mc26_3_or_newer("26.3"));
+    assert!(is_mc26_3_or_newer("26.4"));
+
+    // 1. Exact legacy JSON from WorldPainter `worldpainter.zip` (height 1024, min_y 0)
+    let legacy_wp_json = r##"{
+  "logical_height": 1024,
+  "infiniburn": "#minecraft:infiniburn_overworld",
+  "ambient_light": 0.0,
+  "respawn_anchor_works": false,
+  "has_raids": true,
+  "min_y": 0,
+  "height": 1024,
+  "natural": true,
+  "coordinate_scale": 1.0,
+  "piglin_safe": false,
+  "bed_works": true,
+  "has_skylight": true,
+  "has_ceiling": false,
+  "ultrawarm": false,
+  "effects": "#minecraft:overworld",
+  "monster_spawn_block_light_limit": 0,
+  "monster_spawn_light_level": {
+    "type": "minecraft:uniform",
+    "min_inclusive": 0,
+    "max_inclusive": 7
+  }
+}"##;
+
+    let tmp = tempdir().unwrap();
+    let world_dir = tmp.path().join("imported-9423");
+    let dp_dir = world_dir.join("datapacks");
+    std::fs::create_dir_all(&dp_dir).unwrap();
+    let wp_zip = dp_dir.join("worldpainter.zip");
+
+    {
+        let f = File::create(&wp_zip).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zw.start_file("pack.mcmeta", opts).unwrap();
+        zw.write_all(
+            br#"{"pack":{"pack_format":15,"description":"WorldPainter custom world height"}}"#,
+        )
+        .unwrap();
+        zw.start_file("data/minecraft/dimension_type/overworld.json", opts)
+            .unwrap();
+        zw.write_all(legacy_wp_json.as_bytes()).unwrap();
+        zw.finish().unwrap();
+    }
+
+    // 2. Non-26.x server must be a clean no-op
+    let noop_121 = heal_world_datapacks_for_mc26(&world_dir, "1.21.4").unwrap();
+    assert!(noop_121.is_empty());
+
+    // 3. MC 26.3 server upgrades `worldpainter.zip` cleanly while preserving height=1024
+    let healed = heal_world_datapacks_for_mc26(&world_dir, "26.3").unwrap();
+    assert_eq!(healed.len(), 1);
+    assert_eq!(healed[0].pack_name, "worldpainter.zip");
+    assert_eq!(healed[0].min_y, 0);
+    assert_eq!(healed[0].height, 1024);
+    assert_eq!(healed[0].logical_height, 1024);
+
+    // Backup MUST exist outside `datapacks/` so Minecraft never attempts to load it
+    let backup_path = std::path::PathBuf::from(healed[0].backup_path.as_ref().unwrap());
+    assert!(backup_path.exists());
+    assert!(!backup_path.starts_with(&dp_dir));
+    let dp_entries: Vec<_> = std::fs::read_dir(&dp_dir).unwrap().collect();
+    assert_eq!(dp_entries.len(), 1);
+
+    // Verify upgraded JSON inside the rewritten ZIP archive
+    {
+        let mut archive = ZipArchive::new(File::open(&wp_zip).unwrap()).unwrap();
+        // pack.mcmeta preserved
+        let mut mcmeta = String::new();
+        archive
+            .by_name("pack.mcmeta")
+            .unwrap()
+            .read_to_string(&mut mcmeta)
+            .unwrap();
+        assert!(mcmeta.contains("WorldPainter"));
+
+        // overworld.json upgraded to exact MC 26.3 schema
+        let mut ow_str = String::new();
+        archive
+            .by_name("data/minecraft/dimension_type/overworld.json")
+            .unwrap()
+            .read_to_string(&mut ow_str)
+            .unwrap();
+        let ow: serde_json::Value = serde_json::from_str(&ow_str).unwrap();
+        assert_eq!(ow["has_ender_dragon_fight"].as_bool(), Some(false));
+        assert_eq!(ow["min_y"].as_i64(), Some(0));
+        assert_eq!(ow["height"].as_i64(), Some(1024));
+        assert_eq!(ow["logical_height"].as_i64(), Some(1024));
+        assert_eq!(ow["default_clock"].as_str(), Some("minecraft:overworld"));
+        assert_eq!(ow["timelines"].as_str(), Some("#minecraft:in_overworld"));
+        assert!(ow["attributes"]["minecraft:gameplay/bed_rule"].is_object());
+        assert!(ow["attributes"]["minecraft:gameplay/straw_bed_rule"].is_object());
+        assert_eq!(
+            ow["attributes"]["minecraft:visual/sky_color"].as_str(),
+            Some("#78a7ff")
+        );
+        // Obsolete pre-26.1 root keys stripped
+        assert!(ow.get("effects").is_none());
+        assert!(ow.get("bed_works").is_none());
+        assert!(ow.get("ultrawarm").is_none());
+        assert!(ow.get("natural").is_none());
+    }
+
+    // 4. Second run is 100% idempotent (returns empty, no needless rewrites)
+    let second = heal_world_datapacks_for_mc26(&world_dir, "26.3").unwrap();
+    assert!(second.is_empty());
+
+    // 5. Nether & End templates respect MC 26.1 (`explodes`) vs MC 26.3 (`destroy_on_use` + `straw_bed_rule`)
+    let legacy_nether = r##"{"min_y":0,"height":512,"logical_height":256,"ultrawarm":true,"bed_works":false,"respawn_anchor_works":true,"has_skylight":false,"has_ceiling":true,"piglin_safe":true,"has_raids":false,"coordinate_scale":8.0,"ambient_light":0.1,"infiniburn":"minecraft:infiniburn_nether","effects":"minecraft:the_nether","fixed_time":18000,"monster_spawn_block_light_limit":15,"monster_spawn_light_level":{"type":"minecraft:uniform","value":{"min_inclusive":0,"max_inclusive":7}}}"##;
+
+    let nether_26_1: serde_json::Value = serde_json::from_str(
+        &upgrade_dimension_type_json_for_mc26(
+            "data/minecraft/dimension_type/the_nether.json",
+            legacy_nether,
+            "26.1",
+        )
+        .unwrap()
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(nether_26_1["height"].as_i64(), Some(512));
+    assert_eq!(nether_26_1["has_fixed_time"].as_bool(), Some(true));
+    assert_eq!(nether_26_1["infiniburn"].as_str(), Some("#minecraft:infiniburn_nether"));
+    assert_eq!(
+        nether_26_1["attributes"]["minecraft:gameplay/bed_rule"]["explodes"].as_bool(),
+        Some(true)
+    );
+    assert!(nether_26_1["attributes"]
+        .get("minecraft:gameplay/straw_bed_rule")
+        .is_none());
+    assert_eq!(
+        nether_26_1["monster_spawn_light_level"]["max_inclusive"].as_i64(),
+        Some(7)
+    );
+    assert!(nether_26_1["monster_spawn_light_level"].get("value").is_none());
+
+    let nether_26_3: serde_json::Value = serde_json::from_str(
+        &upgrade_dimension_type_json_for_mc26(
+            "data/minecraft/dimension_type/the_nether.json",
+            legacy_nether,
+            "26.3",
+        )
+        .unwrap()
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        nether_26_3["attributes"]["minecraft:gameplay/bed_rule"]["destroy_on_use"].as_bool(),
+        Some(true)
+    );
+    assert!(nether_26_3["attributes"]["minecraft:gameplay/straw_bed_rule"].is_object());
+
+    // 6. Unzipped folder datapack for `the_end.json` gets `has_ender_dragon_fight: true`
+    let folder_dim = dp_dir
+        .join("custom-end")
+        .join("data")
+        .join("minecraft")
+        .join("dimension_type");
+    std::fs::create_dir_all(&folder_dim).unwrap();
+    std::fs::write(
+        folder_dim.join("the_end.json"),
+        r##"{"min_y":0,"height":384,"logical_height":384,"has_skylight":true,"has_ceiling":false,"coordinate_scale":1.0,"ambient_light":0.25,"infiniburn":"#minecraft:infiniburn_end","effects":"minecraft:the_end","monster_spawn_block_light_limit":0,"monster_spawn_light_level":15}"##,
+    )
+    .unwrap();
+    let folder_healed = heal_world_datapacks_for_mc26(&world_dir, "26.3").unwrap();
+    assert_eq!(folder_healed.len(), 1);
+    let end_after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(folder_dim.join("the_end.json")).unwrap())
+            .unwrap();
+    assert_eq!(end_after["has_ender_dragon_fight"].as_bool(), Some(true));
+    assert_eq!(end_after["default_clock"].as_str(), Some("minecraft:the_end"));
+    assert_eq!(end_after["height"].as_i64(), Some(384));
+
+    // 7. Log parser catches datapack failure as deterministic startup crash
+    let dp_err = "[18:22:30 ERROR]: Failed to load datapacks, can't proceed with server load. You can either fix your datapacks or reset to vanilla with --safeMode";
+    assert_eq!(
+        parse_log_signal(dp_err, ".", 3000),
+        Some(ParsedLogSignal::FatalCrash(dp_err.to_string()))
+    );
+    assert!(is_deterministic_startup_error(dp_err));
+}
+

@@ -53,6 +53,7 @@ use crate::infrastructure::crossplay::config_patcher::{
     sync_all_server_configs, sync_all_server_configs_with_advertise,
     sync_geyser_config_with_advertise, write_eula,
 };
+use crate::infrastructure::crossplay::datapack_healer::heal_world_datapacks_for_mc26;
 use crate::infrastructure::crossplay::installer::{
     ensure_click_guard_plugin, has_luckperms_installed, heal_unstable_via_snapshots,
     install_crossplay_suite, install_curated_addon,
@@ -643,7 +644,7 @@ impl AppService {
             return;
         };
 
-        if manual_stop || exit_code == Some(0) {
+        if manual_stop || (exit_code == Some(0) && fatal_reason.is_none()) {
             self.watchdog_restarts.lock().await.remove(server_id);
             let line = self
                 .logs
@@ -1586,6 +1587,17 @@ impl AppService {
                 }
             }
         }
+
+        // 3d. Auto-Heal legacy pre-26.1 world datapacks (e.g. WorldPainter `worldpainter.zip` custom height)
+        // to valid Minecraft 26.1–26.4+ `dimension_type` JSON before JVM boots so Paper/Vanilla never crashes
+        // with `No key has_ender_dragon_fight in MapLike` / `Failed to load datapacks`.
+        let active_world_dir = Path::new(&server.server_dir).join(&server.active_world);
+        self.heal_world_datapacks_with_logs(
+            server_id,
+            &active_world_dir,
+            &server.minecraft_version,
+        )
+        .await;
 
         // 4. Pre-Flight NAT / UPnP / NAT-PMP BEFORE writing Geyser config & booting JVM!
         // Ensures router port mappings (especially Bedrock WebRTC UDP `19232`) exist BEFORE
@@ -3679,6 +3691,13 @@ impl AppService {
         let cores = self.get_host_telemetry().cpu_cores;
         sync_all_server_configs(&server, cores)?;
         self.repo.upsert_server(&server)?;
+        let switched_world_dir = Path::new(&server.server_dir).join(&server.active_world);
+        self.heal_world_datapacks_with_logs(
+            server_id,
+            &switched_world_dir,
+            &server.minecraft_version,
+        )
+        .await;
         Ok(server)
     }
 
@@ -3689,11 +3708,70 @@ impl AppService {
         target_name: &str,
     ) -> DomainResult<String> {
         let server = self.require_server(server_id)?;
+        let server_dir = PathBuf::from(&server.server_dir);
+        let mc_version = server.minecraft_version.clone();
         let src = source_path.to_path_buf();
         let tname = target_name.to_string();
-        tokio::task::spawn_blocking(move || world_service::import_world(&server, &src, &tname))
-            .await
-            .map_err(|e| DomainError::Internal(format!("Import join error: {e}")))?
+        let imported_name = tokio::task::spawn_blocking(move || {
+            world_service::import_world(&server, &src, &tname)
+        })
+        .await
+        .map_err(|e| DomainError::Internal(format!("Import join error: {e}")))??;
+
+        let imported_world_dir = server_dir.join(&imported_name);
+        self.heal_world_datapacks_with_logs(server_id, &imported_world_dir, &mc_version)
+            .await;
+
+        Ok(imported_name)
+    }
+
+    async fn heal_world_datapacks_with_logs(
+        &self,
+        server_id: &str,
+        world_dir: &Path,
+        minecraft_version: &str,
+    ) {
+        let wdir = world_dir.to_path_buf();
+        let mc_ver = minecraft_version.to_string();
+        let outcome = tokio::task::spawn_blocking(move || {
+            heal_world_datapacks_for_mc26(&wdir, &mc_ver)
+        })
+        .await;
+
+        match outcome {
+            Ok(Ok(healed)) if !healed.is_empty() => {
+                let summary: Vec<String> = healed
+                    .iter()
+                    .map(|h| {
+                        format!(
+                            "{} ({}, min_y={}, height={}, logical_height={})",
+                            h.pack_name, h.dimension_file, h.min_y, h.height, h.logical_height
+                        )
+                    })
+                    .collect();
+                let msg = format!(
+                    "[AetherCore Auto-Fix] Datapack world lama otomatis diperbarui ke skema Minecraft {minecraft_version} (tinggi map kustom tetap terjaga & backup asli disimpan): {}",
+                    summary.join("; ")
+                );
+                let line = self.logs.push(server_id, LogLevel::System, msg).await;
+                self.events.emit_console_log(line);
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                let warn = self
+                    .logs
+                    .push(
+                        server_id,
+                        LogLevel::Warn,
+                        format!("[AetherCore Auto-Fix] Pengecekan datapack dilewati: {e}"),
+                    )
+                    .await;
+                self.events.emit_console_log(warn);
+            }
+            Err(e) => {
+                tracing::warn!("Datapack healer join error: {e}");
+            }
+        }
     }
 
     pub async fn export_world(
