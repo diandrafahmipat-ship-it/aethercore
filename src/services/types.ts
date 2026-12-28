@@ -82,6 +82,8 @@ export interface PerformanceConfig {
   customJvmArgs: string[];
 }
 
+export type BedrockRelayMode = 'auto-p2p' | 'playit-udp-hybrid' | 'custom-udp';
+
 export interface NetworkConfig {
   mode: NetworkMode;
   javaPort: number;
@@ -93,6 +95,8 @@ export interface NetworkConfig {
   customRelayJavaPort: number | null;
   customRelayBedrockPort: number | null;
   upnpEnabled: boolean;
+  bedrockRelayMode?: BedrockRelayMode;
+  bedrockRelayEndpoint?: string | null;
 }
 
 export interface RuntimeReliabilityConfig {
@@ -418,6 +422,10 @@ export interface TunnelStatus {
   bedrockTransport?: string | null;
   directBedrockHost?: string | null;
   directBedrockPort?: number | null;
+  bedrockNatWarning?: string | null;
+  bedrockAdvertisedEndpoints?: string[];
+  bedrockWebrtcPort?: number | null;
+  firewallWarning?: string | null;
 }
 
 export interface PortCheckReport {

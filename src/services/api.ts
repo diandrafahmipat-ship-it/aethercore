@@ -116,6 +116,8 @@ export const api = {
     call<TunnelStatus>('get_tunnel_status', { serverId }),
   startTunnel: (serverId: string) => call<TunnelStatus>('start_tunnel', { serverId }),
   stopTunnel: (serverId: string) => call<void>('stop_tunnel', { serverId }),
+  probeServerNat: (serverId: string) =>
+    call<TunnelStatus>('probe_server_nat', { serverId }),
   checkServerPorts: (serverId: string) =>
     call<PortCheckReport>('check_server_ports', { serverId }),
   suggestFreePorts: (preferredJava?: number, preferredBedrock?: number) =>

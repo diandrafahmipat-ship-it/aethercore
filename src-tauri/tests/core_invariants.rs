@@ -1068,8 +1068,111 @@ async fn live_quiclime_and_stun_end_to_end_verification() {
     let _ = server_task.await;
 }
 
+#[test]
+fn geyser_advertise_addresses_nat_policy_nxs_warning_and_bedrock_booster_selector() {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use aethercore_lib::infrastructure::crossplay::config_patcher::patch_geyser_yaml_with_advertise;
+    use aethercore_lib::infrastructure::networking::nat::{
+        build_bedrock_nat_warning, build_geyser_advertise_addresses, DirectNetworkReport,
+        NatTopology,
+    };
+    use aethercore_lib::infrastructure::networking::playit::extract_webrtc_udp_endpoint_from_lifecycle;
 
+    let cfg = CrossPlayConfig::default();
 
+    // 1. Non-empty advertise-addresses sets list and disables stun-discovery (per Geyser/Warden spec)
+    let adv_list = vec!["147.185.221.25:51234".to_string()];
+    let yaml_adv = patch_geyser_yaml_with_advertise("", &cfg, 25565, true, &adv_list).unwrap();
+    let parsed_adv: serde_yaml::Value = serde_yaml::from_str(&yaml_adv).unwrap();
+    assert_eq!(parsed_adv["bedrock"]["signaling"]["stun-discovery"].as_bool(), Some(false));
+    assert_eq!(
+        parsed_adv["bedrock"]["signaling"]["advertise-addresses"][0].as_str(),
+        Some("147.185.221.25:51234")
+    );
 
+    // 2. Switching back to Auto P2P clears stale advertise-addresses and re-enables stun-discovery
+    let yaml_cleared = patch_geyser_yaml_with_advertise(&yaml_adv, &cfg, 25565, true, &[]).unwrap();
+    let parsed_cleared: serde_yaml::Value = serde_yaml::from_str(&yaml_cleared).unwrap();
+    assert_eq!(parsed_cleared["bedrock"]["signaling"]["stun-discovery"].as_bool(), Some(true));
+    assert!(parsed_cleared["bedrock"]["signaling"]["advertise-addresses"].is_null());
 
+    // 3. Non-CGNAT UPnP mapped WebRTC port advertises Public IPv4 + Global IPv6 cleanly
+    let direct_rep = DirectNetworkReport {
+        stun_public_ip: Some(Ipv4Addr::new(36, 73, 32, 55)),
+        router_wan_ip: Some(Ipv4Addr::new(36, 73, 32, 55)),
+        global_ipv6: Some("2001:db8::1".parse::<Ipv6Addr>().unwrap()),
+        nat_topology: NatTopology::DirectPublic,
+        mapper_used: Some("UPnP IGD".into()),
+        java_tcp_mapped: true,
+        bedrock_udp_mapped: true,
+        bedrock_tcp_mapped: true,
+        webrtc_udp_mapped: true,
+        is_cgnat: false,
+    };
+    let direct_adv = build_geyser_advertise_addresses(Some(&direct_rep), 19232, None);
+    assert_eq!(
+        direct_adv,
+        vec!["36.73.32.55:19232".to_string(), "[2001:db8::1]:19232".to_string()]
+    );
+    assert!(build_bedrock_nat_warning(&direct_rep, 19232, &direct_adv).is_none());
 
+    // 4. ISP CGNAT without relay keeps STUN open (empty advertise list) and warns about Door error
+    let cgnat_rep = DirectNetworkReport {
+        stun_public_ip: Some(Ipv4Addr::new(36, 73, 32, 55)),
+        router_wan_ip: Some(Ipv4Addr::new(100, 64, 10, 2)),
+        global_ipv6: None,
+        nat_topology: NatTopology::SymmetricOrCgnat,
+        mapper_used: Some("UPnP IGD".into()),
+        java_tcp_mapped: true,
+        bedrock_udp_mapped: true,
+        bedrock_tcp_mapped: true,
+        webrtc_udp_mapped: true,
+        is_cgnat: true,
+    };
+    let cgnat_adv = build_geyser_advertise_addresses(Some(&cgnat_rep), 19232, None);
+    assert!(cgnat_adv.is_empty());
+    let warn = build_bedrock_nat_warning(&cgnat_rep, 19232, &cgnat_adv).unwrap();
+    assert!(warn.contains("CGNAT") && warn.contains("Door"));
+
+    // 5. Explicit Bedrock UDP Booster endpoint overrides CGNAT & clears Door warning
+    let relay_adv = build_geyser_advertise_addresses(
+        Some(&cgnat_rep),
+        19232,
+        Some("udp://147.185.221.25:51234/"),
+    );
+    assert_eq!(relay_adv, vec!["147.185.221.25:51234".to_string()]);
+    assert!(build_bedrock_nat_warning(&cgnat_rep, 19232, &relay_adv).is_none());
+
+    // 6. Real Warden NXS assisted connection check failure log parses cleanly
+    let nxs_warn_line = "[12:51:19 WARN]: [Geyser-Spigot] NXS: IPv4 assisted connection check from vin1 failed. Some players may still be able to connect. Check UDP port 23363 in your firewall.";
+    assert_eq!(
+        parse_log_signal(nxs_warn_line, ".", 3000),
+        Some(ParsedLogSignal::NetherNetCheckWarning {
+            region: "vin1".into(),
+            port: Some(23363),
+        })
+    );
+
+    // 7. Hybrid Bedrock UDP Booster prefers exact `:19232` tunnel over Java `:25565` tunnel
+    let lifecycle_json = serde_json::json!({
+        "state": "running",
+        "data": {
+            "tunnels": [
+                {
+                    "display_address": "java-srv.gl.joinmc.link",
+                    "destination": "127.0.0.1:25565",
+                    "is_disabled": false
+                },
+                {
+                    "display_address": "147.185.221.25:51234",
+                    "destination": "127.0.0.1:19232",
+                    "is_disabled": false
+                }
+            ]
+        }
+    });
+    assert_eq!(
+        extract_webrtc_udp_endpoint_from_lifecycle(&lifecycle_json, 25565, 19232).as_deref(),
+        Some("147.185.221.25:51234")
+    );
+}

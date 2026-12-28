@@ -50,14 +50,24 @@ pub async fn map_upnp_ports(
     bedrock_port: Option<u16>,
 ) -> DomainResult<UpnpLeaseResult> {
     let local_ip = detect_local_ipv4()?;
-    let options = SearchOptions {
-        timeout: Some(Duration::from_secs(4)),
+    let lan_options = SearchOptions {
+        bind_addr: SocketAddr::new(IpAddr::V4(local_ip), 0),
+        timeout: Some(Duration::from_secs(3)),
         ..Default::default()
     };
 
-    let gateway = search_gateway(options)
-        .await
-        .map_err(|e| DomainError::Network(format!("No UPnP IGD router detected: {e}")))?;
+    let gateway = match search_gateway(lan_options).await {
+        Ok(gw) => gw,
+        Err(_) => {
+            let fallback_options = SearchOptions {
+                timeout: Some(Duration::from_secs(3)),
+                ..Default::default()
+            };
+            search_gateway(fallback_options)
+                .await
+                .map_err(|e| DomainError::Network(format!("No UPnP IGD router detected: {e}")))?
+        }
+    };
 
     let external_ip = gateway
         .get_external_ip()

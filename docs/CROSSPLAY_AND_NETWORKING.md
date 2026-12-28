@@ -51,3 +51,17 @@ For advanced users running their own FRP/Nginx/Velocity relay on a VPS.
 
 ### Mode 4: Playit.gg (`playit-tunnel` — Optional Legacy)
 Available if you prefer managing static tunnel addresses through your Playit.gg web dashboard.
+
+---
+
+## 3. Solving Bedrock `Door (InitialConnection-83)` on Cellular 4G/5G & ISP CGNAT
+
+Minecraft Bedrock `1.26.60+` replaced RakNet with **NetherNet** (Stage 1: HTTPS Signaling on `*.wdn.gg:443` via Warden; Stage 2: direct WebRTC UDP media on `bedrock.webrtc-port`, default `19232`).
+
+- **`Door (InitialConnection-83)`** happens when Stage 1 (HTTPS Signaling) succeeds, **but Stage 2 (WebRTC UDP)** cannot hole-punch because the **host is behind ISP CGNAT / closed router** AND the **Bedrock player is on Cellular 4G/5G (Symmetric NAT)** — Warden itself never relays gameplay UDP.
+- AetherCore `v1.0.9+` solves this cleanly with two paths inside **AetherNet Mandiri**:
+  1. **Pre-Flight UPnP/NAT-PMP + Auto `advertise-addresses` (Zero Website):** Before Geyser boots, AetherCore maps TCP `25565`, UDP `19132`, TCP `19132`, and **WebRTC UDP `19232`** on your router (bound to your active LAN IPv4 interface) and checks Linux `ufw`. If your ISP gives a non-CGNAT Public IPv4 (or Global IPv6), AetherCore writes `bedrock.signaling.advertise-addresses` automatically so Cellular 4G/5G connects with **0 relay**.
+  2. **1-Click Hybrid Bedrock CGNAT Booster (`playit-udp-hybrid`) / Custom UDP (`custom-udp`):** For hosts strictly behind ISP CGNAT (e.g. Telkom IndiHome):
+     - **Java / TLauncher / Rust** remains on ultra-fast zero-website **AetherNet QUIC (`*.e4mc.link`, ~50–60ms)**.
+     - **Bedrock WebRTC UDP (`19232`)** forwards through a free standalone Playit Custom UDP tunnel (or your own VPS/FRP `IP:Port`). AetherCore resolves the public UDP endpoint to a numeric `IPv4:port`, injects it into `Geyser/config.yml` (`bedrock.signaling.advertise-addresses`, `stun-discovery: false`), and sends `geyser reload` live. Bedrock players continue joining cleanly via `*.wdn.gg` Port `443` with **0 `Door` errors on 4G/5G**!
+

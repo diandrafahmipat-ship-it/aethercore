@@ -455,3 +455,142 @@ pub async fn discover_and_map_direct(
         is_cgnat,
     }
 }
+
+/// Computes the exact list of `bedrock.signaling.advertise-addresses` entries to write into Geyser `config.yml`:
+/// 1. If an explicit UDP relay endpoint is provided (Playit Free UDP Booster or Custom UDP Forward/VPS),
+///    always advertise it (plus Global IPv6 if present) so Cellular 4G/5G Symmetric NAT clients bypass CGNAT cleanly.
+/// 2. Else if UPnP/NAT-PMP mapped the WebRTC UDP port on a non-CGNAT Public IPv4, advertise `<public_ip>:<webrtc_port>`
+///    (plus Global IPv6 if present) for 0-relay direct access from Cellular 4G/5G and every network worldwide.
+/// 3. Else (CGNAT / unmapped router in AutoP2p mode), return empty `Vec` so Geyser keeps `stun-discovery: true`
+///    and `assisted-joins: true` (allowing LAN + Cone-to-Cone Wi-Fi + IPv6 STUN discovery without blocking IPv4 STUN).
+pub fn build_geyser_advertise_addresses(
+    report: Option<&DirectNetworkReport>,
+    webrtc_port: u16,
+    explicit_udp_relay: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+
+    if let Some(raw_relay) = explicit_udp_relay.map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = normalize_endpoint_string(raw_relay);
+        if !normalized.is_empty() {
+            out.push(normalized);
+        }
+        if let Some(v6) = report.and_then(|r| r.global_ipv6) {
+            let v6_ep = format!("[{v6}]:{webrtc_port}");
+            if !out.contains(&v6_ep) {
+                out.push(v6_ep);
+            }
+        }
+        return out;
+    }
+
+    if let Some(rep) = report {
+        let public_v4 = rep.stun_public_ip.or(rep.router_wan_ip);
+        if let Some(ip) = public_v4 {
+            if !rep.is_cgnat && rep.webrtc_udp_mapped {
+                out.push(format!("{ip}:{webrtc_port}"));
+                if let Some(v6) = rep.global_ipv6 {
+                    out.push(format!("[{v6}]:{webrtc_port}"));
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Strips optional URL schemes (`udp://`, `http://`, `https://`) and trailing slashes from an endpoint.
+pub fn normalize_endpoint_string(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_scheme = trimmed
+        .strip_prefix("udp://")
+        .or_else(|| trimmed.strip_prefix("tcp://"))
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    without_scheme.trim_end_matches('/').trim().to_string()
+}
+
+/// Resolves a hostname-based UDP relay endpoint (e.g. `foo.gl.at.ply.gg:51234`) to a literal
+/// `IPv4:port` string when DNS succeeds, because WebRTC ICE candidates work most reliably across
+/// mobile cellular carriers (iOS/Android 4G/5G) when given numeric IP addresses.
+pub async fn resolve_advertise_endpoint(raw: &str) -> String {
+    let clean = normalize_endpoint_string(raw);
+    let Some((host, port_str)) = clean.rsplit_once(':') else {
+        return clean;
+    };
+    let Ok(port) = port_str.parse::<u16>() else {
+        return clean;
+    };
+    if host.parse::<Ipv4Addr>().is_ok() || host.starts_with('[') {
+        return format!("{host}:{port}");
+    }
+    if let Ok(Ok(addrs)) =
+        tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host((host, port))).await
+    {
+        if let Some(v4) = addrs.into_iter().find_map(|sa| match sa {
+            SocketAddr::V4(v4) => Some(v4),
+            SocketAddr::V6(_) => None,
+        }) {
+            return format!("{}:{}", v4.ip(), v4.port());
+        }
+    }
+    format!("{host}:{port}")
+}
+
+/// Checks non-invasively whether Linux UFW firewall is enabled and may block inbound WebRTC UDP.
+/// Requires zero root permissions and never blocks on subprocess execution.
+pub fn detect_local_firewall_warning(webrtc_port: u16) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(conf) = std::fs::read_to_string("/etc/ufw/ufw.conf") {
+            let enabled = conf
+                .lines()
+                .any(|l| l.trim().eq_ignore_ascii_case("ENABLED=yes"));
+            if enabled {
+                if let Ok(rules) = std::fs::read_to_string("/etc/ufw/user.rules") {
+                    let needle = format!("--dport {webrtc_port}");
+                    if rules.contains(&needle) {
+                        return None;
+                    }
+                }
+                return Some(format!(
+                    "Firewall UFW aktif di Linux — pastikan UDP {webrtc_port} dibuka agar Bedrock dari luar Wi-Fi tidak terblokir: sudo ufw allow {webrtc_port}/udp"
+                ));
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = webrtc_port;
+    None
+}
+
+/// Produces a concise Indonesian NAT warning when a server behind ISP CGNAT or an unmapped router
+/// has no Bedrock UDP relay configured (explaining why Cellular 4G/5G devices hit `Door / InitialConnection-83`).
+pub fn build_bedrock_nat_warning(
+    report: &DirectNetworkReport,
+    webrtc_port: u16,
+    advertised: &[String],
+) -> Option<String> {
+    if !advertised.is_empty() {
+        return None;
+    }
+    if report.is_cgnat {
+        Some(format!(
+            "ISP CGNAT terdeteksi (IP router berbeda dari IP publik {}). Pemain Java 100% aman, dan Bedrock 1 Wi-Fi lancar, namun HP data seluler 4G/5G dapat terkena error 'Door (InitialConnection-83)' karena port UDP {} tertutup ISP. Aktifkan 1-Klik 'Bedrock CGNAT Booster' di tab Network!",
+            report
+                .stun_public_ip
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| "internet".into()),
+            webrtc_port
+        ))
+    } else if !report.webrtc_udp_mapped && report.global_ipv6.is_none() {
+        Some(format!(
+            "Router tidak merespons UPnP/NAT-PMP untuk UDP {}. Pemain 1 Wi-Fi lancar, namun HP data seluler 4G/5G bisa terkena error 'Door'. Aktifkan UPnP/IPv6 di router atau nyalakan 1-Klik 'Bedrock CGNAT Booster' di tab Network.",
+            webrtc_port
+        ))
+    } else {
+        None
+    }
+}
+

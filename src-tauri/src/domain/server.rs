@@ -167,6 +167,20 @@ impl Default for PerformanceConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BedrockRelayMode {
+    /// 100% zero-website: Pre-flight UPnP/NAT-PMP + auto advertise-addresses (non-CGNAT)
+    /// + Global IPv6 + Warden NXS STUN assisted-joins.
+    #[default]
+    AutoP2p,
+    /// Hybrid CGNAT Booster: Java stays on 58ms zero-website AetherNet QUIC, while Bedrock
+    /// WebRTC UDP (`webrtc-port`) routes through a free Playit UDP tunnel advertised to Warden NXS.
+    PlayitUdpHybrid,
+    /// Custom UDP forwarder / VPS / manual port-forward (`ip:port`) advertised to Warden NXS.
+    CustomUdp,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NetworkConfig {
@@ -180,6 +194,10 @@ pub struct NetworkConfig {
     pub custom_relay_java_port: Option<u16>,
     pub custom_relay_bedrock_port: Option<u16>,
     pub upnp_enabled: bool,
+    #[serde(default)]
+    pub bedrock_relay_mode: BedrockRelayMode,
+    #[serde(default)]
+    pub bedrock_relay_endpoint: Option<String>,
 }
 
 impl Default for NetworkConfig {
@@ -195,6 +213,8 @@ impl Default for NetworkConfig {
             custom_relay_java_port: None,
             custom_relay_bedrock_port: None,
             upnp_enabled: true,
+            bedrock_relay_mode: BedrockRelayMode::AutoP2p,
+            bedrock_relay_endpoint: None,
         }
     }
 }

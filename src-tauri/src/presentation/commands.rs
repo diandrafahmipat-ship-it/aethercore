@@ -282,6 +282,14 @@ pub async fn stop_tunnel(svc: State<'_, Arc<AppService>>, server_id: String) -> 
 }
 
 #[tauri::command]
+pub async fn probe_server_nat(
+    svc: State<'_, Arc<AppService>>,
+    server_id: String,
+) -> CmdResult<TunnelStatus> {
+    svc.probe_server_nat(&server_id).await.map_err(Into::into)
+}
+
+#[tauri::command]
 pub async fn check_server_ports(
     svc: State<'_, Arc<AppService>>,
     server_id: String,

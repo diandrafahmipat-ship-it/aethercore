@@ -334,6 +334,12 @@ where
         bedrock_transport: Some("Playit.gg UDP Tunnel".to_string()),
         direct_bedrock_host: None,
         direct_bedrock_port: None,
+        bedrock_nat_warning: None,
+        bedrock_advertised_endpoints: Vec::new(),
+        bedrock_webrtc_port: Some(
+            crate::infrastructure::networking::upnp::compute_webrtc_port(local_bedrock_port),
+        ),
+        firewall_warning: None,
     };
 
     let status = Arc::new(RwLock::new(initial_status.clone()));
@@ -671,7 +677,7 @@ async fn run_playit_claim_flow<F>(
             .json(&ClaimSetupReq {
                 code: claim_code.clone(),
                 agent_type: "assignable",
-                version: "aethercore 1.0.4",
+                version: "aethercore 1.0.9",
             })
             .send()
             .await;
@@ -759,3 +765,287 @@ async fn run_playit_claim_flow<F>(
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
+
+/// Update emitted by the lightweight Hybrid Bedrock CGNAT UDP Booster (`playitd` UDP-only sidecar).
+#[derive(Debug, Clone)]
+pub struct BedrockUdpBoosterUpdate {
+    pub active: bool,
+    pub public_udp_endpoint: Option<String>,
+    pub claim_url: Option<String>,
+    pub message: String,
+}
+
+/// Selects the best public Playit UDP endpoint forwarding to Geyser's local WebRTC UDP port
+/// (`webrtc_port`, e.g. `19232`) from a Playit `running` lifecycle JSON payload.
+pub fn extract_webrtc_udp_endpoint_from_lifecycle(
+    lifecycle: &Value,
+    local_java_port: u16,
+    local_webrtc_port: u16,
+) -> Option<String> {
+    let data = lifecycle.get("data")?;
+    let agent = serde_json::from_value::<PlayitAgentState>(data.clone()).ok()?;
+    let enabled: Vec<&PlayitTunnelState> =
+        agent.tunnels.iter().filter(|t| !t.is_disabled).collect();
+
+    let webrtc_suffix = format!(":{local_webrtc_port}");
+    let java_suffix = format!(":{local_java_port}");
+
+    // 1. Exact destination match for Geyser webrtc-port (e.g. `127.0.0.1:19232`)
+    for t in &enabled {
+        let addr = t.display_address.trim();
+        if t.destination.ends_with(&webrtc_suffix) && split_host_port(addr).is_some() {
+            return Some(addr.to_string());
+        }
+    }
+
+    // 2. Fallback: Playit UDP/Bedrock tunnel (`.at.ply.gg`) with valid host:port
+    for t in &enabled {
+        let addr = t.display_address.trim();
+        if (addr.contains(".at.ply.gg") || addr.contains("bedrock"))
+            && split_host_port(addr).is_some()
+        {
+            return Some(addr.to_string());
+        }
+    }
+
+    // 3. Fallback: any non-Java tunnel with explicit `host:port`
+    for t in &enabled {
+        let addr = t.display_address.trim();
+        if !t.destination.ends_with(&java_suffix)
+            && !addr.contains(".joinmc.link")
+            && split_host_port(addr).is_some()
+        {
+            return Some(addr.to_string());
+        }
+    }
+
+    None
+}
+
+/// Launches `playitd` ONLY as a Bedrock WebRTC UDP CGNAT Booster sidecar alongside AetherNet Mandiri.
+/// Java/TLauncher/Rust stays on ultra-fast 58ms zero-website AetherNet QUIC, while this daemon
+/// exposes a public UDP endpoint forwarding to `127.0.0.1:<local_webrtc_port>` for Geyser `advertise-addresses`.
+#[allow(clippy::too_many_arguments)]
+pub async fn start_playit_bedrock_udp_booster<F>(
+    server_id: String,
+    http: HttpClient,
+    playit_bin: &Path,
+    secret_path: &Path,
+    local_java_port: u16,
+    local_webrtc_port: u16,
+    on_update: F,
+) -> DomainResult<Arc<PlayitHandle>>
+where
+    F: Fn(BedrockUdpBoosterUpdate) + Send + Sync + 'static,
+{
+    if let Some(parent) = secret_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+
+    let mut cmd = Command::new(playit_bin);
+    cmd.arg("--secret-path")
+        .arg(secret_path)
+        .arg("--ipc")
+        .arg("stdio")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd.spawn().map_err(|e| {
+        DomainError::Network(format!(
+            "Failed to launch Bedrock UDP Booster daemon {}: {e}",
+            playit_bin.display()
+        ))
+    })?;
+
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| DomainError::Network("Failed to capture booster stdin".into()))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| DomainError::Network("Failed to capture booster stdout".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| DomainError::Network("Failed to capture booster stderr".into()))?;
+
+    let dummy_status = TunnelStatus {
+        server_id,
+        mode: NetworkMode::AetherDirect,
+        active: false,
+        claim_url: None,
+        java_endpoint: None,
+        bedrock_host: None,
+        bedrock_port: Some(local_webrtc_port),
+        latency_ms: None,
+        public_ip: None,
+        upnp_mapped: false,
+        message: "Menyiapkan Bedrock CGNAT UDP Booster...".into(),
+        relay_region: None,
+        nat_type: None,
+        direct_java_endpoint: None,
+        direct_ipv6_endpoint: None,
+        bedrock_transport: Some("Bedrock CGNAT UDP Booster".into()),
+        direct_bedrock_host: None,
+        direct_bedrock_port: None,
+        bedrock_nat_warning: None,
+        bedrock_advertised_endpoints: Vec::new(),
+        bedrock_webrtc_port: Some(local_webrtc_port),
+        firewall_warning: None,
+    };
+    let status = Arc::new(RwLock::new(dummy_status));
+    let (stdin_tx, mut stdin_rx) = mpsc::channel::<String>(32);
+    let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<()>();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let claim_started = Arc::new(AtomicBool::new(false));
+    let cb = Arc::new(on_update);
+
+    let _ = stdin_tx
+        .send(r#"{"ipc_version":3,"request_id":1,"request":{"type":"subscribe"}}"#.to_string())
+        .await;
+
+    tokio::spawn(async move {
+        let mut stdin = stdin;
+        while let Some(msg) = stdin_rx.recv().await {
+            if stdin.write_all(msg.as_bytes()).await.is_err()
+                || stdin.write_all(b"\n").await.is_err()
+                || stdin.flush().await.is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    {
+        let st = Arc::clone(&status);
+        let cb_c = Arc::clone(&cb);
+        let tx_c = stdin_tx.clone();
+        let claim_flag = Arc::clone(&claim_started);
+        let stopped_c = Arc::clone(&stopped);
+        let http_c = http.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let Some(lifecycle) = extract_playit_lifecycle(&line) else {
+                    continue;
+                };
+                let state = lifecycle
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match state {
+                    "waiting_for_secret" | "has_invalid_secret" => {
+                        if !claim_flag.swap(true, Ordering::SeqCst) {
+                            let st_inner = Arc::clone(&st);
+                            let cb_inner = Arc::clone(&cb_c);
+                            let tx_inner = tx_c.clone();
+                            let stop_inner = Arc::clone(&stopped_c);
+                            let http_inner = http_c.clone();
+                            tokio::spawn(async move {
+                                let cb_bridge = Arc::new(move |ts: TunnelStatus| {
+                                    cb_inner(BedrockUdpBoosterUpdate {
+                                        active: false,
+                                        public_udp_endpoint: None,
+                                        claim_url: ts.claim_url,
+                                        message: format!(
+                                            "Bedrock Booster: Buka Claim Link Playit (1x saja), lalu tambahkan 1 tunnel Custom UDP -> Local Port {local_webrtc_port}"
+                                        ),
+                                    });
+                                });
+                                run_playit_claim_flow(
+                                    st_inner,
+                                    cb_bridge,
+                                    tx_inner,
+                                    stop_inner,
+                                    http_inner,
+                                    local_java_port,
+                                    local_webrtc_port,
+                                )
+                                .await;
+                            });
+                        }
+                    }
+                    "running" => {
+                        if let Some(ep) = extract_webrtc_udp_endpoint_from_lifecycle(
+                            &lifecycle,
+                            local_java_port,
+                            local_webrtc_port,
+                        ) {
+                            cb_c(BedrockUdpBoosterUpdate {
+                                active: true,
+                                public_udp_endpoint: Some(ep.clone()),
+                                claim_url: None,
+                                message: format!(
+                                    "Bedrock CGNAT Booster Aktif ({ep} -> UDP :{local_webrtc_port})"
+                                ),
+                            });
+                        } else {
+                            let login_link = lifecycle
+                                .pointer("/data/login_link")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .or_else(|| Some("https://playit.gg/account/tunnels".into()));
+                            cb_c(BedrockUdpBoosterUpdate {
+                                active: false,
+                                public_udp_endpoint: None,
+                                claim_url: login_link,
+                                message: format!(
+                                    "Agen Playit terhubung! Buat 1 tunnel Custom UDP ke port lokal {local_webrtc_port} di Playit.gg agar Bedrock 4G/5G langsung tembus CGNAT."
+                                ),
+                            });
+                        }
+                    }
+                    "error" | "disabled_over_limit" => {
+                        let err_msg = lifecycle
+                            .pointer("/data/message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Bedrock UDP Booster error");
+                        cb_c(BedrockUdpBoosterUpdate {
+                            active: false,
+                            public_udp_endpoint: None,
+                            claim_url: None,
+                            message: format!("Bedrock Booster: {err_msg}"),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr).lines();
+        while let Ok(Some(_)) = reader.next_line().await {}
+    });
+
+    {
+        let stopped_c = Arc::clone(&stopped);
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = child.wait() => {}
+                _ = &mut kill_rx => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                }
+            }
+            stopped_c.store(true, Ordering::SeqCst);
+        });
+    }
+
+    Ok(Arc::new(PlayitHandle {
+        status,
+        stdin_tx,
+        kill_tx: Mutex::new(Some(kill_tx)),
+        stopped,
+    }))
+}
+

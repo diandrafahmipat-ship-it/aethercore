@@ -106,6 +106,14 @@ pub struct TunnelStatus {
     pub direct_bedrock_host: Option<String>,
     #[serde(default)]
     pub direct_bedrock_port: Option<u16>,
+    #[serde(default)]
+    pub bedrock_nat_warning: Option<String>,
+    #[serde(default)]
+    pub bedrock_advertised_endpoints: Vec<String>,
+    #[serde(default)]
+    pub bedrock_webrtc_port: Option<u16>,
+    #[serde(default)]
+    pub firewall_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

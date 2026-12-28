@@ -1,21 +1,30 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   Ban,
+  CheckCircle2,
   ExternalLink,
   Laptop,
   MapPin,
   Network,
   Play,
+  RefreshCw,
   Shield,
   Smartphone,
   Square,
   UserCheck,
   UserMinus,
   Users,
+  Zap,
 } from 'lucide-react';
 import { api, formatIpcError } from '../../services/api';
-import type { NetworkMode, PortCheckReport, ServerSummary } from '../../services/types';
+import type {
+  BedrockRelayMode,
+  NetworkMode,
+  PortCheckReport,
+  ServerSummary,
+} from '../../services/types';
 import { useStudioStore } from '../../stores/useStudioStore';
 import { Button } from '../../components/Button';
 import { RolesPermissionsPanel } from './RolesPermissionsPanel';
@@ -33,6 +42,12 @@ export function NetworkPlayersTab({ server }: NetworkPlayersTabProps) {
   const pushToast = useStudioStore((s) => s.pushToast);
 
   const [mode, setMode] = useState<NetworkMode>(server.instance.network.mode);
+  const [bedrockRelayMode, setBedrockRelayMode] = useState<BedrockRelayMode>(
+    server.instance.network.bedrockRelayMode ?? 'auto-p2p',
+  );
+  const [bedrockRelayEndpoint, setBedrockRelayEndpoint] = useState(
+    server.instance.network.bedrockRelayEndpoint ?? '',
+  );
   const [playitJava, setPlayitJava] = useState(
     server.instance.network.playitJavaAddress ?? '',
   );
@@ -53,34 +68,105 @@ export function NetworkPlayersTab({ server }: NetworkPlayersTabProps) {
   );
 
   const [busyTunnel, setBusyTunnel] = useState(false);
+  const [probingNat, setProbingNat] = useState(false);
+  const [savingNet, setSavingNet] = useState(false);
   const [portReport, setPortReport] = useState<PortCheckReport | null>(null);
   const [checkingPorts, setCheckingPorts] = useState(false);
   const [tpCoords, setTpCoords] = useState('0 100 0');
   const [manualPlayer, setManualPlayer] = useState('');
 
-  const players = metrics?.onlinePlayers ?? [];
+  useEffect(() => {
+    setMode(server.instance.network.mode);
+    setBedrockRelayMode(server.instance.network.bedrockRelayMode ?? 'auto-p2p');
+    setBedrockRelayEndpoint(server.instance.network.bedrockRelayEndpoint ?? '');
+  }, [
+    server.instance.id,
+    server.instance.network.mode,
+    server.instance.network.bedrockRelayMode,
+    server.instance.network.bedrockRelayEndpoint,
+  ]);
 
-  const handleSaveNetwork = async () => {
+  const players = metrics?.onlinePlayers ?? [];
+  const webrtcPort =
+    tunnel?.bedrockWebrtcPort ??
+    (server.instance.crossplay.bedrockPort <= 65435
+      ? server.instance.crossplay.bedrockPort + 100
+      : server.instance.crossplay.bedrockPort - 100);
+  const advertisedEndpoints = tunnel?.bedrockAdvertisedEndpoints ?? [];
+
+  const persistNetworkConfig = async (
+    nextMode: NetworkMode,
+    nextBedrockRelayMode: BedrockRelayMode,
+    nextBedrockRelayEndpoint: string,
+    toastTitle = 'Pengaturan jaringan disimpan',
+  ) => {
+    setSavingNet(true);
     try {
       const updated = {
         ...server.instance,
         network: {
           ...server.instance.network,
-          mode,
+          mode: nextMode,
           playitJavaAddress: playitJava.trim() || null,
           playitBedrockAddress: playitBedrockHost.trim() || null,
           playitBedrockPort: Number(playitBedrockPort) || null,
           customRelayHost: relayHost.trim() || null,
           customRelayJavaPort: Number(relayJavaPort) || null,
           customRelayBedrockPort: Number(relayBedrockPort) || null,
-          upnpEnabled: mode === 'aether-direct' || mode === 'direct-upnp',
+          upnpEnabled: nextMode === 'aether-direct' || nextMode === 'direct-upnp',
+          bedrockRelayMode: nextBedrockRelayMode,
+          bedrockRelayEndpoint: nextBedrockRelayEndpoint.trim() || null,
         },
       };
       await api.updateServerConfig(updated);
       await refreshServers();
-      pushToast('success', 'Network mode saved', `Active mode: ${mode}`);
+      pushToast(
+        'success',
+        toastTitle,
+        server.status === 'online'
+          ? 'Konfigurasi Geyser & jaringan langsung disinkronkan (geyser reload dikirim).'
+          : `Mode aktif: ${nextMode} · Bedrock: ${nextBedrockRelayMode}`,
+      );
     } catch (err) {
       pushToast('error', 'Save failed', formatIpcError(err));
+    } finally {
+      setSavingNet(false);
+    }
+  };
+
+  const handleSaveNetwork = async () => {
+    await persistNetworkConfig(mode, bedrockRelayMode, bedrockRelayEndpoint);
+  };
+
+  const handleQuickEnableBooster = async () => {
+    setMode('aether-direct');
+    setBedrockRelayMode('playit-udp-hybrid');
+    await persistNetworkConfig(
+      'aether-direct',
+      'playit-udp-hybrid',
+      bedrockRelayEndpoint,
+      'Bedrock CGNAT Booster diaktifkan!',
+    );
+  };
+
+  const handleProbeNat = async () => {
+    setProbingNat(true);
+    try {
+      const status = await api.probeServerNat(sid);
+      setTunnelStatus(status);
+      pushToast(
+        status.bedrockAdvertisedEndpoints && status.bedrockAdvertisedEndpoints.length > 0
+          ? 'success'
+          : 'info',
+        'Diagnostik NAT & UPnP selesai',
+        status.bedrockAdvertisedEndpoints && status.bedrockAdvertisedEndpoints.length > 0
+          ? `Jalur Bedrock 4G/5G terverifikasi: ${status.bedrockAdvertisedEndpoints.join(', ')}`
+          : status.natType ?? 'Hasil NAT diperbarui.',
+      );
+    } catch (err) {
+      pushToast('error', 'Gagal menguji NAT', formatIpcError(err));
+    } finally {
+      setProbingNat(false);
     }
   };
 
@@ -145,7 +231,16 @@ export function NetworkPlayersTab({ server }: NetworkPlayersTabProps) {
               Publikasikan server secara mandiri untuk teman lintas Wi-Fi hingga luar negeri — tanpa website, tanpa login, tanpa VPN di perangkat pemain.
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="secondary"
+              size="xs"
+              disabled={probingNat}
+              icon={<RefreshCw className={`h-3.5 w-3.5 ${probingNat ? 'animate-spin' : ''}`} />}
+              onClick={() => void handleProbeNat()}
+            >
+              {probingNat ? 'Menguji NAT...' : 'Test Ulang NAT & UPnP'}
+            </Button>
             <Button
               variant="secondary"
               size="xs"
@@ -186,7 +281,7 @@ export function NetworkPlayersTab({ server }: NetworkPlayersTabProps) {
               id: 'aether-direct' as NetworkMode,
               title: 'AetherNet Mandiri (Default)',
               badge: 'Tanpa Website',
-              desc: '100% otomatis: UPnP/NAT-PMP Direct + node QUIC tercepat (Singapore ~20ms) untuk Java/Rust & Direct WebRTC P2P untuk Bedrock.',
+              desc: '100% otomatis: UPnP/NAT-PMP Direct + node QUIC tercepat (Asia-Pacific ~50ms) untuk Java/Rust & NetherNet WebRTC untuk Bedrock.',
             },
             {
               id: 'direct-upnp' as NetworkMode,
@@ -230,11 +325,13 @@ export function NetworkPlayersTab({ server }: NetworkPlayersTabProps) {
 
         {/* Mode-specific status & configuration */}
         {(mode === 'aether-direct' || mode === 'direct-upnp') && (
-          <div className="panel-elevated p-4 space-y-3">
+          <div className="panel-elevated p-4 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-medium text-[#E5E7EB]">
                 Status Jaringan:{' '}
-                <span className="text-emerald-400">{tunnel?.message ?? 'Siap aktif otomatis saat Start Server'}</span>
+                <span className="text-emerald-400">
+                  {tunnel?.message ?? 'Siap aktif otomatis saat Start Server'}
+                </span>
               </span>
               {tunnel?.latencyMs !== null && tunnel?.latencyMs !== undefined && (
                 <span className="text-xs font-mono tabular-nums text-emerald-400">
@@ -262,12 +359,168 @@ export function NetworkPlayersTab({ server }: NetworkPlayersTabProps) {
                 </div>
               </div>
               <div className="bg-[#0E1014] border border-white/[0.06] rounded-md p-2.5">
-                <div className="text-[10px] uppercase text-[#6B7280]">Bedrock Transport</div>
+                <div className="text-[10px] uppercase text-[#6B7280]">Bedrock WebRTC UDP</div>
                 <div className="text-emerald-400 mt-0.5 truncate">
-                  {tunnel?.bedrockTransport ?? 'Direct WebRTC P2P + RakNet'}
+                  {advertisedEndpoints.length > 0
+                    ? `4G/5G ✓ (${advertisedEndpoints[0]})`
+                    : tunnel?.bedrockTransport ?? `Lokal UDP :${webrtcPort}`}
                 </div>
               </div>
             </div>
+
+            {/* Bedrock Remote Access / Anti-Error "Door" (InitialConnection-83) Section */}
+            {server.instance.crossplay.enabled && (
+              <div className="border-t border-white/[0.07] pt-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-semibold text-[#F3F4F6] flex items-center gap-1.5">
+                      <Smartphone className="h-3.5 w-3.5 text-emerald-400" />
+                      Bedrock Lintas Jaringan &amp; Data Seluler 4G/5G (Solusi Error &ldquo;Door&rdquo;)
+                    </h3>
+                    <p className="text-[11px] text-[#9CA3AF] mt-0.5">
+                      Minecraft Bedrock 1.26.60+ memakai WebRTC UDP (port lokal{' '}
+                      <code className="font-mono text-[#E5E7EB]">{webrtcPort}</code>). Jika ISP Anda memakai CGNAT (IndiHome) dan teman di HP data seluler 4G/5G terkena error{' '}
+                      <code className="font-mono text-amber-300">Door (InitialConnection-83)</code>, aktifkan{' '}
+                      <strong className="text-[#F3F4F6]">Bedrock CGNAT Booster</strong> di bawah — Java tetap 100% tanpa website &amp; super cepat!
+                    </p>
+                  </div>
+                  {advertisedEndpoints.length > 0 && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-mono bg-emerald-500/12 text-emerald-400 border border-emerald-500/25">
+                      <CheckCircle2 className="h-3 w-3" />
+                      Advertised: {advertisedEndpoints.join(', ')}
+                    </span>
+                  )}
+                </div>
+
+                {/* Live NAT / Firewall warning callout */}
+                {tunnel?.bedrockNatWarning && advertisedEndpoints.length === 0 && (
+                  <div className="rounded-lg border border-amber-500/25 bg-amber-500/[0.06] px-3 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                    <div className="flex items-start gap-2 min-w-0">
+                      <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+                      <div className="text-[11px] text-amber-100/90 leading-relaxed">
+                        {tunnel.bedrockNatWarning}
+                      </div>
+                    </div>
+                    {bedrockRelayMode === 'auto-p2p' && (
+                      <Button
+                        variant="amber"
+                        size="xs"
+                        disabled={savingNet}
+                        className="shrink-0"
+                        icon={<Zap className="h-3 w-3" />}
+                        onClick={() => void handleQuickEnableBooster()}
+                      >
+                        Aktifkan Bedrock Booster
+                      </Button>
+                    )}
+                  </div>
+                )}
+
+                {tunnel?.firewallWarning && (
+                  <div className="rounded-md border border-white/[0.08] bg-[#0E1014] px-3 py-2 text-[11px] font-mono text-amber-300/90">
+                    {tunnel.firewallWarning}
+                  </div>
+                )}
+
+                {/* 3 Bedrock Relay Modes */}
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                  {[
+                    {
+                      id: 'auto-p2p' as BedrockRelayMode,
+                      title: 'Auto Direct P2P (0 Website)',
+                      badge: '0 Relay',
+                      desc: `Otomatis UPnP/NAT-PMP + IPv6 + Warden STUN. Terbaik jika router mendukung UPnP/IPv6 atau non-CGNAT.`,
+                    },
+                    {
+                      id: 'playit-udp-hybrid' as BedrockRelayMode,
+                      title: 'Bedrock CGNAT Booster',
+                      badge: 'Anti-Door 4G/5G',
+                      desc: `Java tetap 58ms tanpa website di AetherNet QUIC; khusus Bedrock UDP :${webrtcPort} melewati Playit Free UDP -> tembus semua jaringan 4G/5G!`,
+                    },
+                    {
+                      id: 'custom-udp' as BedrockRelayMode,
+                      title: 'Custom UDP Forward / VPS',
+                      badge: 'Manual IP:Port',
+                      desc: `Masukkan IP:Port publik dari Port Forward router manual, FRP, atau VPS yang meneruskan UDP ke :${webrtcPort}.`,
+                    },
+                  ].map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setBedrockRelayMode(opt.id)}
+                      className={`text-left p-2.5 rounded-lg border transition-colors cursor-pointer ${
+                        bedrockRelayMode === opt.id
+                          ? 'bg-[#161920] border-emerald-500/40'
+                          : 'bg-[#0E1014] border-white/[0.06] hover:border-white/[0.14]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11.5px] font-semibold text-[#F3F4F6]">
+                          {opt.title}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-white/[0.05] text-[#9CA3AF]">
+                          {opt.badge}
+                        </span>
+                      </div>
+                      <p className="text-[10.5px] text-[#9CA3AF] mt-1 leading-relaxed">
+                        {opt.desc}
+                      </p>
+                    </button>
+                  ))}
+                </div>
+
+                {bedrockRelayMode === 'playit-udp-hybrid' && (
+                  <div className="rounded-lg border border-white/[0.07] bg-[#0E1014] p-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-[11px] text-[#D1D5DB]">
+                        <strong>Cara 1x Setup Gratis (30 detik):</strong> Klik{' '}
+                        <span className="text-emerald-400">Save Network Settings</span>, lalu buka link Playit.gg di kanan &amp; buat <strong>1 tunnel Custom UDP</strong> ke Local Port{' '}
+                        <code className="font-mono text-emerald-400">{webrtcPort}</code>. AetherCore otomatis menyuntikkannya ke Geyser — pemain Bedrock tetap masuk via alamat{' '}
+                        <code className="font-mono text-[#F3F4F6]">*.wdn.gg</code> Port{' '}
+                        <code className="font-mono text-[#F3F4F6]">443</code>!
+                      </div>
+                      {tunnel?.claimUrl && (
+                        <Button
+                          variant="amber"
+                          size="xs"
+                          icon={<ExternalLink className="h-3 w-3" />}
+                          onClick={() => void api.openExternalUrl(tunnel.claimUrl!)}
+                        >
+                          Buka Playit.gg (UDP :{webrtcPort})
+                        </Button>
+                      )}
+                    </div>
+                    <label className="block space-y-1">
+                      <span className="text-[10.5px] text-[#9CA3AF]">
+                        Endpoint UDP Publik Terdeteksi (otomatis terisi oleh agen, atau bisa tempel manual IP:Port)
+                      </span>
+                      <input
+                        className="input-field w-full font-mono text-xs"
+                        placeholder="Contoh: 147.185.221.25:51234 atau example.gl.at.ply.gg:51234"
+                        value={bedrockRelayEndpoint}
+                        onChange={(e) => setBedrockRelayEndpoint(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                )}
+
+                {bedrockRelayMode === 'custom-udp' && (
+                  <div className="rounded-lg border border-white/[0.07] bg-[#0E1014] p-3 space-y-1.5">
+                    <label className="block space-y-1">
+                      <span className="text-[11px] text-[#9CA3AF]">
+                        Public UDP Endpoint (`IP:Port` yang meneruskan UDP ke port lokal {webrtcPort})
+                      </span>
+                      <input
+                        className="input-field w-full font-mono text-xs"
+                        placeholder={`Contoh: 203.0.113.10:${webrtcPort} atau vps.domainanda.com:${webrtcPort}`}
+                        value={bedrockRelayEndpoint}
+                        onChange={(e) => setBedrockRelayEndpoint(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -366,11 +619,16 @@ export function NetworkPlayersTab({ server }: NetworkPlayersTabProps) {
             </div>
           ) : (
             <span className="text-xs text-[#6B7280]">
-              Save network changes to synchronize Connection Share Card.
+              Save network changes to synchronize Connection Share Card &amp; Geyser config.
             </span>
           )}
-          <Button variant="primary" size="xs" onClick={() => void handleSaveNetwork()}>
-            Save Network Settings
+          <Button
+            variant="primary"
+            size="xs"
+            disabled={savingNet}
+            onClick={() => void handleSaveNetwork()}
+          >
+            {savingNet ? 'Menyimpan...' : 'Save Network Settings'}
           </Button>
         </div>
       </section>

@@ -81,6 +81,7 @@ pub trait RunnerObserver: Send + Sync + 'static {
     fn on_log(&self, line: ConsoleLogLine);
     fn on_status_change(&self, server_id: &str, status: ServerStatus);
     fn on_nethernet_endpoint(&self, _server_id: &str, _host: String, _port: u16) {}
+    fn on_nethernet_warning(&self, _server_id: &str, _region: String, _port: Option<u16>) {}
     fn on_process_exit(
         &self,
         server_id: &str,
@@ -392,6 +393,9 @@ async fn process_output_line(
             }
             ParsedLogSignal::NetherNetEndpoint { host, port } => {
                 observer.on_nethernet_endpoint(&handle.server_id, host, port);
+            }
+            ParsedLogSignal::NetherNetCheckWarning { region, port } => {
+                observer.on_nethernet_warning(&handle.server_id, region, port);
             }
             ParsedLogSignal::FatalCrash(msg) => {
                 *fatal_reason.lock().await = Some(msg);

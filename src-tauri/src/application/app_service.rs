@@ -37,7 +37,8 @@ use crate::domain::security::{
     ensure_contained_path, sanitize_console_command, sanitize_filename, sanitize_slug, validate_port,
 };
 use crate::domain::server::{
-    CreateServerRequest, NetworkMode, ServerEngine, ServerInstance, ServerStatus, ServerSummary,
+    BedrockRelayMode, CreateServerRequest, NetworkMode, ServerEngine, ServerInstance, ServerStatus,
+    ServerSummary,
 };
 use crate::domain::telemetry::{
     ConsoleLogLine, HostTelemetry, JavaRuntimeInfo, LogLevel, ServerMetrics, TunnelStatus,
@@ -48,7 +49,10 @@ use crate::infrastructure::backup::gdrive::{
     ensure_drive_folder, get_valid_access_token, list_remote_backups,
 };
 use crate::infrastructure::backup::secret_store::HybridSecretStore;
-use crate::infrastructure::crossplay::config_patcher::{sync_all_server_configs, write_eula};
+use crate::infrastructure::crossplay::config_patcher::{
+    sync_all_server_configs, sync_all_server_configs_with_advertise,
+    sync_geyser_config_with_advertise, write_eula,
+};
 use crate::infrastructure::crossplay::installer::{
     ensure_click_guard_plugin, has_luckperms_installed, heal_unstable_via_snapshots,
     install_crossplay_suite, install_curated_addon,
@@ -56,15 +60,18 @@ use crate::infrastructure::crossplay::installer::{
 use crate::infrastructure::networking::autonomous::{
     start_autonomous_network, AutonomousNetworkHandle,
 };
-use crate::infrastructure::networking::nat::{discover_and_map_direct, unmap_nat_pmp_ports};
+use crate::infrastructure::networking::nat::{
+    build_bedrock_nat_warning, build_geyser_advertise_addresses, detect_local_firewall_warning,
+    discover_and_map_direct, resolve_advertise_endpoint, unmap_nat_pmp_ports, DirectNetworkReport,
+};
 use crate::infrastructure::networking::playit::{
-    ensure_playit_binary, start_playit_agent, PlayitHandle,
+    ensure_playit_binary, start_playit_agent, start_playit_bedrock_udp_booster, PlayitHandle,
 };
 use crate::infrastructure::networking::port_check::{
     check_ports_and_latency, find_free_tcp_port, find_free_udp_port, is_tcp_port_free,
     is_udp_port_free, suggest_conflict_free_ports, PortCheckReport, SuggestedPorts,
 };
-use crate::infrastructure::networking::upnp::unmap_upnp_ports;
+use crate::infrastructure::networking::upnp::{compute_webrtc_port, unmap_upnp_ports};
 use crate::infrastructure::process::anti_sleep::AntiSleepController;
 use crate::infrastructure::process::jvm_flags::build_jvm_flags;
 use crate::infrastructure::process::jvm_provisioner::{
@@ -117,10 +124,12 @@ pub struct AppService {
     pub logs: Arc<ConsoleLogStore>,
     pub events: Arc<dyn EventSink>,
 
-    running: RwLock<HashMap<String, Arc<RunningServerHandle>>>,
+    running: Arc<RwLock<HashMap<String, Arc<RunningServerHandle>>>>,
     autonomous_tunnels: RwLock<HashMap<String, Arc<AutonomousNetworkHandle>>>,
     tunnels: RwLock<HashMap<String, Arc<PlayitHandle>>>,
+    bedrock_relays: RwLock<HashMap<String, Arc<PlayitHandle>>>,
     tunnel_snapshots: Arc<RwLock<HashMap<String, TunnelStatus>>>,
+    nxs_warning_logged: Mutex<HashSet<String>>,
     watchdog_restarts: Mutex<HashMap<String, u32>>,
     last_backup_at: Mutex<HashMap<String, Instant>>,
     last_scheduled_restart_day: Mutex<HashMap<String, String>>,
@@ -233,10 +242,18 @@ impl RunnerObserver for ServiceRunnerObserver {
         };
         let sid = server_id.to_string();
         tokio::spawn(async move {
-            if let Some(auto_handle) = svc.autonomous_tunnels.read().await.get(&sid).cloned() {
+            let has_advertised = if let Some(auto_handle) =
+                svc.autonomous_tunnels.read().await.get(&sid).cloned()
+            {
                 auto_handle
                     .set_nethernet_bedrock_endpoint(host.clone(), port)
                     .await;
+                !auto_handle
+                    .status
+                    .read()
+                    .await
+                    .bedrock_advertised_endpoints
+                    .is_empty()
             } else {
                 let updated = {
                     let mut snaps = svc.tunnel_snapshots.write().await;
@@ -252,20 +269,84 @@ impl RunnerObserver for ServiceRunnerObserver {
                     }
                 };
                 if let Some(snap) = updated {
+                    let adv = !snap.bedrock_advertised_endpoints.is_empty();
                     svc.events.emit_tunnel_status(snap);
+                    adv
+                } else {
+                    false
                 }
-            }
+            };
             let note = svc
                 .logs
                 .push(
                     &sid,
                     LogLevel::System,
-                    format!(
-                        "[AetherNet Bedrock P2P] Alamat publik Bedrock aktif: {host} (Port {port}) — Direct WebRTC P2P tanpa website/relay!"
-                    ),
+                    if has_advertised {
+                        format!(
+                            "[AetherNet Bedrock 4G/5G Ready] Alamat Bedrock aktif: {host} (Port {port}) — jalur UDP publik terverifikasi, aman dari error 'Door'!"
+                        )
+                    } else {
+                        format!(
+                            "[AetherNet Bedrock P2P] Alamat publik Bedrock aktif: {host} (Port {port}) — Direct WebRTC P2P tanpa website/relay!"
+                        )
+                    },
                 )
                 .await;
             svc.events.emit_console_log(note);
+        });
+    }
+
+    fn on_nethernet_warning(&self, server_id: &str, region: String, port: Option<u16>) {
+        let Some(svc) = self.service.upgrade() else {
+            return;
+        };
+        let sid = server_id.to_string();
+        tokio::spawn(async move {
+            let webrtc_port = svc
+                .repo
+                .get_server(&sid)
+                .ok()
+                .flatten()
+                .map(|s| compute_webrtc_port(s.crossplay.bedrock_port))
+                .unwrap_or(19232);
+            let port_desc = port
+                .map(|p| format!("UDP {p} (lokal {webrtc_port})"))
+                .unwrap_or_else(|| format!("UDP {webrtc_port}"));
+            let warning_msg = format!(
+                "Uji koneksi Bedrock Warden ({region}) gagal menjangkau {port_desc} dari internet (ISP CGNAT / port tertutup). Pemain 1 Wi-Fi lancar, namun HP data seluler 4G/5G dapat terkena error 'Door (InitialConnection-83)'. Buka tab Network untuk aktifkan 1-Klik Bedrock CGNAT Booster atau UPnP/IPv6 router."
+            );
+
+            if let Some(auto_handle) = svc.autonomous_tunnels.read().await.get(&sid).cloned() {
+                auto_handle
+                    .set_bedrock_nat_warning(Some(warning_msg.clone()))
+                    .await;
+            } else {
+                let updated = {
+                    let mut snaps = svc.tunnel_snapshots.write().await;
+                    if let Some(snap) = snaps.get_mut(&sid) {
+                        snap.bedrock_nat_warning = Some(warning_msg.clone());
+                        Some(snap.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(snap) = updated {
+                    svc.events.emit_tunnel_status(snap);
+                }
+            }
+
+            let should_log = svc.nxs_warning_logged.lock().await.insert(sid.clone());
+            if should_log {
+                let line = svc
+                    .logs
+                    .push(
+                        &sid,
+                        LogLevel::Warn,
+                        format!("[AetherNet Bedrock Diagnostik] {warning_msg}"),
+                    )
+                    .await;
+                svc.events.emit_console_log(line);
+            }
         });
     }
 
@@ -343,10 +424,12 @@ impl AppService {
             anti_sleep,
             logs,
             events,
-            running: RwLock::new(HashMap::new()),
+            running: Arc::new(RwLock::new(HashMap::new())),
             autonomous_tunnels: RwLock::new(HashMap::new()),
             tunnels: RwLock::new(HashMap::new()),
+            bedrock_relays: RwLock::new(HashMap::new()),
             tunnel_snapshots: Arc::new(RwLock::new(HashMap::new())),
+            nxs_warning_logged: Mutex::new(HashSet::new()),
             watchdog_restarts: Mutex::new(HashMap::new()),
             last_backup_at: Mutex::new(HashMap::new()),
             last_scheduled_restart_day: Mutex::new(HashMap::new()),
@@ -1282,22 +1365,54 @@ impl AppService {
         updated.network.bedrock_port = updated.crossplay.bedrock_port;
         updated.updated_at = Utc::now();
 
-        let previous_mode = self
-            .repo
-            .get_server(&updated.id)?
-            .map(|s| s.network.mode);
+        let previous_net = self.repo.get_server(&updated.id)?.map(|s| s.network);
 
+        // Normalize & resolve explicit Bedrock UDP relay endpoint if configured
+        if let Some(raw_ep) = updated
+            .network
+            .bedrock_relay_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let resolved = resolve_advertise_endpoint(raw_ep).await;
+            updated.network.bedrock_relay_endpoint = Some(resolved);
+        } else {
+            updated.network.bedrock_relay_endpoint = None;
+        }
+
+        let explicit_advertise = self.resolve_explicit_bedrock_advertise(&updated).await;
         let cores = self.get_host_telemetry().cpu_cores;
-        sync_all_server_configs(&updated, cores)?;
+        sync_all_server_configs_with_advertise(&updated, cores, &explicit_advertise)?;
         self.repo.upsert_server(&updated)?;
 
         let is_running = self.running.read().await.contains_key(&updated.id);
-        let mode_changed = previous_mode.is_some_and(|m| m != updated.network.mode);
+        let mode_changed = previous_net
+            .as_ref()
+            .is_some_and(|n| n.mode != updated.network.mode);
+        let bedrock_relay_changed = previous_net.as_ref().is_some_and(|n| {
+            n.bedrock_relay_mode != updated.network.bedrock_relay_mode
+                || n.bedrock_relay_endpoint != updated.network.bedrock_relay_endpoint
+        });
 
-        if mode_changed {
+        if mode_changed || bedrock_relay_changed {
             let _ = self.stop_tunnel(&updated.id).await;
             if is_running {
-                let _ = self.start_tunnel_for_server(&updated).await;
+                let _ = self
+                    .start_tunnel_for_server_with_preflight(&updated, None, explicit_advertise)
+                    .await;
+                if updated.crossplay.enabled && updated.crossplay.install_geyser {
+                    if let Some(handle) = self.running.read().await.get(&updated.id).cloned() {
+                        let _ = handle.send_command("geyser reload").await;
+                    }
+                }
+            } else {
+                let idle = build_idle_tunnel_status(&updated);
+                self.tunnel_snapshots
+                    .write()
+                    .await
+                    .insert(updated.id.clone(), idle.clone());
+                self.events.emit_tunnel_status(idle);
             }
         } else if !is_running {
             let idle = build_idle_tunnel_status(&updated);
@@ -1315,8 +1430,8 @@ impl AppService {
                 .push(
                     &updated.id,
                     LogLevel::System,
-                    if mode_changed {
-                        "[AetherCore] Mode jaringan diperbarui secara langsung & konfigurasi tersinkronisasi.".into()
+                    if mode_changed || bedrock_relay_changed {
+                        "[AetherCore] Pengaturan jaringan & Bedrock Relay diperbarui live (geyser reload dikirim).".into()
                     } else {
                         "[AetherCore] Configuration synced to disk. Some settings (ports, RAM, world) apply on next restart.".into()
                     },
@@ -1337,6 +1452,7 @@ impl AppService {
             return Err(DomainError::Conflict("Server is already running".into()));
         }
 
+        self.nxs_warning_logged.lock().await.remove(server_id);
         let mut server = self.require_server(server_id)?;
 
         // 1. Apply any pending staged mod/plugin operations atomically before JVM boots
@@ -1471,19 +1587,56 @@ impl AppService {
             }
         }
 
-        // 4. Sync configs + generate Java-version-safe optimized JVM flags
+        // 4. Pre-Flight NAT / UPnP / NAT-PMP BEFORE writing Geyser config & booting JVM!
+        // Ensures router port mappings (especially Bedrock WebRTC UDP `19232`) exist BEFORE
+        // Geyser binds UDP `19232` and registers with Warden NXS, preventing `Door (InitialConnection-83)`.
+        let bedrock_port_opt = server
+            .crossplay
+            .enabled
+            .then_some(server.crossplay.bedrock_port);
+        let webrtc_port = compute_webrtc_port(server.crossplay.bedrock_port);
+        let preflight_nat: Option<DirectNetworkReport> = if matches!(
+            server.network.mode,
+            NetworkMode::AetherDirect | NetworkMode::DirectUpnp
+        ) {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                discover_and_map_direct(server.network.java_port, bedrock_port_opt),
+            )
+            .await
+            .ok()
+        } else {
+            None
+        };
+
+        let explicit_relay = self.resolve_explicit_bedrock_relay_str(&server).await;
+        let advertised_endpoints = build_geyser_advertise_addresses(
+            preflight_nat.as_ref(),
+            webrtc_port,
+            explicit_relay.as_deref(),
+        );
+
+        if let Some(ref rep) = preflight_nat {
+            self.emit_nat_diagnostic_logs(server_id, rep, webrtc_port, &advertised_endpoints)
+                .await;
+        }
+
+        // 5. Sync configs (including exact Geyser `advertise-addresses`) + generate optimized JVM flags
         let telemetry = self.get_host_telemetry();
-        sync_all_server_configs(&server, telemetry.cpu_cores)?;
+        sync_all_server_configs_with_advertise(&server, telemetry.cpu_cores, &advertised_endpoints)?;
         let (_rec, safe_max_mb) = self.hardware.recommended_ram_bounds_mb();
         let jvm_args = build_jvm_flags(&server.performance, java_info.major_version, safe_max_mb)?;
 
-        // 5. Acquire OS anti-sleep if enabled
+        // 6. Acquire OS anti-sleep if enabled
         if server.reliability.anti_sleep_enabled {
             self.anti_sleep.acquire();
         }
 
-        // 6. Start networking mode (Playit tunnel or UPnP) automatically
-        if let Err(e) = self.start_tunnel_for_server(&server).await {
+        // 7. Start networking stack (AetherNet Mandiri + optional Bedrock CGNAT Booster / Playit / UPnP)
+        if let Err(e) = self
+            .start_tunnel_for_server_with_preflight(&server, preflight_nat, advertised_endpoints)
+            .await
+        {
             let warn = self
                 .logs
                 .push(
@@ -1942,16 +2095,260 @@ impl AppService {
 
     pub async fn start_tunnel(&self, server_id: &str) -> DomainResult<TunnelStatus> {
         let server = self.require_server(server_id)?;
-        self.start_tunnel_for_server(&server).await
+        let explicit_advertise = self.resolve_explicit_bedrock_advertise(&server).await;
+        self.start_tunnel_for_server_with_preflight(&server, None, explicit_advertise)
+            .await
     }
 
-    async fn start_tunnel_for_server(&self, server: &ServerInstance) -> DomainResult<TunnelStatus> {
+    async fn resolve_explicit_bedrock_relay_str(&self, server: &ServerInstance) -> Option<String> {
+        match server.network.bedrock_relay_mode {
+            BedrockRelayMode::AutoP2p => None,
+            BedrockRelayMode::PlayitUdpHybrid | BedrockRelayMode::CustomUdp => {
+                let raw = server
+                    .network
+                    .bedrock_relay_endpoint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                Some(resolve_advertise_endpoint(raw).await)
+            }
+        }
+    }
+
+    async fn resolve_explicit_bedrock_advertise(&self, server: &ServerInstance) -> Vec<String> {
+        let webrtc_port = compute_webrtc_port(server.crossplay.bedrock_port);
+        let relay = self.resolve_explicit_bedrock_relay_str(server).await;
+        build_geyser_advertise_addresses(None, webrtc_port, relay.as_deref())
+    }
+
+    async fn emit_nat_diagnostic_logs(
+        &self,
+        server_id: &str,
+        report: &DirectNetworkReport,
+        webrtc_port: u16,
+        advertised: &[String],
+    ) {
+        let pub_ip = report
+            .stun_public_ip
+            .or(report.router_wan_ip)
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "tidak terdeteksi".into());
+        let mapper = report
+            .mapper_used
+            .as_deref()
+            .unwrap_or("tidak ada respon UPnP/NAT-PMP");
+        let ipv6_str = report
+            .global_ipv6
+            .map(|v6| v6.to_string())
+            .unwrap_or_else(|| "tidak aktif".into());
+        let adv_str = if advertised.is_empty() {
+            "STUN otomatis (P2P)".to_string()
+        } else {
+            advertised.join(", ")
+        };
+        let summary = format!(
+            "[AetherNet NAT] Topologi: {} | IP Publik: {} | Mapper: {} (WebRTC UDP {}: {}) | IPv6: {} | Geyser Advertise: {}",
+            report.nat_topology.display_label(),
+            pub_ip,
+            mapper,
+            webrtc_port,
+            if report.webrtc_udp_mapped { "Mapped ✓" } else { "Belum terbuka" },
+            ipv6_str,
+            adv_str,
+        );
+        let level = if report.is_cgnat && advertised.is_empty() {
+            LogLevel::Warn
+        } else {
+            LogLevel::System
+        };
+        let line = self.logs.push(server_id, level, summary).await;
+        self.events.emit_console_log(line);
+
+        if let Some(fw) = detect_local_firewall_warning(webrtc_port) {
+            let fw_line = self
+                .logs
+                .push(server_id, LogLevel::Warn, format!("[AetherNet Firewall] {fw}"))
+                .await;
+            self.events.emit_console_log(fw_line);
+        }
+    }
+
+    async fn start_bedrock_udp_booster_sidecar(
+        &self,
+        server: &ServerInstance,
+        auto_handle: Arc<AutonomousNetworkHandle>,
+    ) -> DomainResult<()> {
+        if let Some(old_relay) = self.bedrock_relays.write().await.remove(&server.id) {
+            old_relay.stop().await;
+        }
+        let webrtc_port = compute_webrtc_port(server.crossplay.bedrock_port);
+        let task_id = format!("playit-bedrock-{}", server.id);
+        let events_dl = Arc::clone(&self.events);
+        let sid_dl = server.id.clone();
+        let task_id_c = task_id.clone();
+
+        let bin = ensure_playit_binary(&self.http, &self.bin_dir(), move |dl, total, speed_bps| {
+            let pct = total
+                .filter(|&t| t > 0)
+                .map(|t| (dl as f32 / t as f32) * 100.0)
+                .unwrap_or(40.0);
+            events_dl.emit_download_progress(DownloadProgressEvent {
+                task_id: task_id_c.clone(),
+                server_id: Some(sid_dl.clone()),
+                stage: "Bedrock CGNAT UDP Booster".into(),
+                label: "Mengunduh agen UDP ringan untuk Bedrock 4G/5G...".into(),
+                next_goal: format!(
+                    "Berikutnya: Menyalakan forward UDP ke port lokal {webrtc_port} agar HP seluler bebas error Door."
+                ),
+                current_step: 1,
+                total_steps: 2,
+                downloaded_bytes: dl,
+                total_bytes: total,
+                speed_bps,
+                progress_pct: pct,
+                steps: vec![
+                    TaskStepStatus {
+                        title: "Unduh Binary Agen UDP".into(),
+                        state: TaskStepState::Active,
+                        detail: Some(format!("{:.1} MB", dl as f64 / 1_048_576.0)),
+                    },
+                    TaskStepStatus {
+                        title: format!("Hubungkan Bedrock WebRTC UDP :{webrtc_port}"),
+                        state: TaskStepState::Pending,
+                        detail: None,
+                    },
+                ],
+                done: false,
+            });
+        })
+        .await?;
+
+        self.events.emit_download_progress(DownloadProgressEvent {
+            task_id,
+            server_id: Some(server.id.clone()),
+            stage: "Bedrock CGNAT UDP Booster".into(),
+            label: "Bedrock CGNAT UDP Booster siap!".into(),
+            next_goal: "Menghubungkan jalur UDP publik untuk Bedrock...".into(),
+            current_step: 2,
+            total_steps: 2,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            speed_bps: 0,
+            progress_pct: 100.0,
+            steps: vec![],
+            done: true,
+        });
+
+        let secret_path = Path::new(&server.server_dir)
+            .join(".aethercore")
+            .join("playit.toml");
+        let repo_c = Arc::clone(&self.repo);
+        let logs_c = Arc::clone(&self.logs);
+        let events_c = Arc::clone(&self.events);
+        let running_c = Arc::clone(&self.running);
+        let sid_cb = server.id.clone();
+        let last_applied = Arc::new(Mutex::new(
+            server
+                .network
+                .bedrock_relay_endpoint
+                .clone()
+                .unwrap_or_default(),
+        ));
+
+        let relay_handle = start_playit_bedrock_udp_booster(
+            server.id.clone(),
+            self.http.clone(),
+            &bin,
+            &secret_path,
+            server.network.java_port,
+            webrtc_port,
+            move |upd| {
+                let auto_h = Arc::clone(&auto_handle);
+                let repo = Arc::clone(&repo_c);
+                let logs = Arc::clone(&logs_c);
+                let events = Arc::clone(&events_c);
+                let running = Arc::clone(&running_c);
+                let sid = sid_cb.clone();
+                let applied_guard = Arc::clone(&last_applied);
+                tokio::spawn(async move {
+                    if let Some(raw_ep) = upd.public_udp_endpoint {
+                        let resolved = resolve_advertise_endpoint(&raw_ep).await;
+                        auto_h
+                            .set_bedrock_advertised_endpoints(
+                                vec![resolved.clone()],
+                                Some(format!("Bedrock CGNAT Booster Aktif ({resolved})")),
+                            )
+                            .await;
+
+                        let changed = {
+                            let mut prev = applied_guard.lock().await;
+                            if *prev != resolved {
+                                *prev = resolved.clone();
+                                true
+                            } else {
+                                false
+                            }
+                        };
+
+                        if let Ok(Some(mut srv)) = repo.get_server(&sid) {
+                            if srv.network.bedrock_relay_endpoint.as_deref() != Some(&resolved) {
+                                srv.network.bedrock_relay_endpoint = Some(resolved.clone());
+                                srv.updated_at = Utc::now();
+                                let _ = repo.upsert_server(&srv);
+                            }
+                            let _ = sync_geyser_config_with_advertise(
+                                &srv,
+                                std::slice::from_ref(&resolved),
+                            );
+                            if changed {
+                                let msg = format!(
+                                    "[AetherNet Bedrock Booster] Jalur UDP publik aktif ({resolved} -> lokal :{webrtc_port}). Menerapkan ke Geyser (geyser reload) — Bedrock 4G/5G siap masuk tanpa error 'Door'!"
+                                );
+                                let line = logs.push(&sid, LogLevel::System, msg).await;
+                                events.emit_console_log(line);
+                                if let Some(run_h) = running.read().await.get(&sid).cloned() {
+                                    let _ = run_h.send_command("geyser reload").await;
+                                }
+                            }
+                        }
+                    } else if upd.claim_url.is_some() {
+                        auto_h
+                            .set_bedrock_booster_claim(upd.claim_url.clone(), Some(upd.message))
+                            .await;
+                    }
+                });
+            },
+        )
+        .await?;
+
+        self.bedrock_relays
+            .write()
+            .await
+            .insert(server.id.clone(), relay_handle);
+        Ok(())
+    }
+
+    async fn start_tunnel_for_server_with_preflight(
+        &self,
+        server: &ServerInstance,
+        preflight_nat: Option<DirectNetworkReport>,
+        initial_advertised: Vec<String>,
+    ) -> DomainResult<TunnelStatus> {
         match server.network.mode {
             NetworkMode::AetherDirect => {
                 if let Some(old_playit) = self.tunnels.write().await.remove(&server.id) {
                     old_playit.stop().await;
                 }
-                if let Some(existing) = self.autonomous_tunnels.read().await.get(&server.id) {
+                if let Some(existing) = self.autonomous_tunnels.read().await.get(&server.id).cloned()
+                {
+                    if server.crossplay.enabled
+                        && server.network.bedrock_relay_mode == BedrockRelayMode::PlayitUdpHybrid
+                        && !self.bedrock_relays.read().await.contains_key(&server.id)
+                    {
+                        let _ = self
+                            .start_bedrock_udp_booster_sidecar(server, Arc::clone(&existing))
+                            .await;
+                    }
                     return Ok(existing.status.read().await.clone());
                 }
 
@@ -1972,6 +2369,8 @@ impl AppService {
                     self.http.clone(),
                     server.network.java_port,
                     bedrock,
+                    preflight_nat,
+                    initial_advertised,
                     move |status| {
                         events_c.emit_tunnel_status(status.clone());
                         let snaps = Arc::clone(&snapshots_c);
@@ -2013,16 +2412,39 @@ impl AppService {
                 self.autonomous_tunnels
                     .write()
                     .await
-                    .insert(sid_c.clone(), handle);
+                    .insert(sid_c.clone(), Arc::clone(&handle));
                 self.tunnel_snapshots
                     .write()
                     .await
                     .insert(sid_c, snap.clone());
+
+                if server.crossplay.enabled
+                    && server.network.bedrock_relay_mode == BedrockRelayMode::PlayitUdpHybrid
+                {
+                    if let Err(e) = self
+                        .start_bedrock_udp_booster_sidecar(server, handle)
+                        .await
+                    {
+                        let warn = self
+                            .logs
+                            .push(
+                                &server.id,
+                                LogLevel::Warn,
+                                format!("[AetherNet Bedrock Booster] Gagal menyalakan booster UDP: {e}"),
+                            )
+                            .await;
+                        self.events.emit_console_log(warn);
+                    }
+                }
+
                 Ok(snap)
             }
             NetworkMode::PlayitTunnel => {
                 if let Some(old_auto) = self.autonomous_tunnels.write().await.remove(&server.id) {
                     old_auto.stop().await;
+                }
+                if let Some(old_relay) = self.bedrock_relays.write().await.remove(&server.id) {
+                    old_relay.stop().await;
                 }
                 if let Some(existing) = self.tunnels.read().await.get(&server.id) {
                     return Ok(existing.status.read().await.clone());
@@ -2155,11 +2577,18 @@ impl AppService {
                 if let Some(old_playit) = self.tunnels.write().await.remove(&server.id) {
                     old_playit.stop().await;
                 }
+                if let Some(old_relay) = self.bedrock_relays.write().await.remove(&server.id) {
+                    old_relay.stop().await;
+                }
                 let bedrock = server
                     .crossplay
                     .enabled
                     .then_some(server.crossplay.bedrock_port);
-                let report = discover_and_map_direct(server.network.java_port, bedrock).await;
+                let webrtc_port = compute_webrtc_port(server.crossplay.bedrock_port);
+                let report = match preflight_nat {
+                    Some(rep) => rep,
+                    None => discover_and_map_direct(server.network.java_port, bedrock).await,
+                };
                 let pub_ip = report
                     .stun_public_ip
                     .or(report.router_wan_ip)
@@ -2172,8 +2601,15 @@ impl AppService {
                     .map(|ip| format!("{ip}:{}", server.network.java_port))
                     .or_else(|| ipv6_ep.clone());
                 let active = (report.java_tcp_mapped && !report.is_cgnat) || ipv6_ep.is_some();
+                let advertised = if initial_advertised.is_empty() {
+                    build_geyser_advertise_addresses(Some(&report), webrtc_port, None)
+                } else {
+                    initial_advertised
+                };
+                let nat_warn = build_bedrock_nat_warning(&report, webrtc_port, &advertised);
+                let fw_warn = detect_local_firewall_warning(webrtc_port);
                 let msg = if report.is_cgnat {
-                    "ISP Anda menggunakan CGNAT (IP publik berbagi). Gunakan mode AetherNet Mandiri agar tetap bisa diakses dari luar Wi-Fi tanpa website!".into()
+                    "ISP Anda menggunakan CGNAT (IP publik berbagi). Gunakan mode AetherNet Mandiri + Bedrock CGNAT Booster agar bisa diakses dari mana saja!".into()
                 } else if report.java_tcp_mapped {
                     let mapper = report.mapper_used.as_deref().unwrap_or("UPnP/NAT-PMP");
                     format!("Direct Public IPv4 aktif via {mapper} (0 Relay · Latensi minimum)")
@@ -2192,7 +2628,9 @@ impl AppService {
                     bedrock_port: bedrock,
                     latency_ms: Some(0),
                     public_ip: pub_ip.clone(),
-                    upnp_mapped: report.java_tcp_mapped || report.bedrock_udp_mapped,
+                    upnp_mapped: report.java_tcp_mapped
+                        || report.bedrock_udp_mapped
+                        || report.webrtc_udp_mapped,
                     message: msg,
                     relay_region: Some("Direct 0-Relay".into()),
                     nat_type: Some(report.nat_topology.display_label().to_string()),
@@ -2201,6 +2639,10 @@ impl AppService {
                     bedrock_transport: bedrock.map(|_| "Direct UDP + NetherNet P2P".into()),
                     direct_bedrock_host: pub_ip,
                     direct_bedrock_port: bedrock,
+                    bedrock_nat_warning: nat_warn,
+                    bedrock_advertised_endpoints: advertised,
+                    bedrock_webrtc_port: Some(webrtc_port),
+                    firewall_warning: fw_warn,
                 };
                 self.tunnel_snapshots
                     .write()
@@ -2216,6 +2658,9 @@ impl AppService {
                 if let Some(old_playit) = self.tunnels.write().await.remove(&server.id) {
                     old_playit.stop().await;
                 }
+                if let Some(old_relay) = self.bedrock_relays.write().await.remove(&server.id) {
+                    old_relay.stop().await;
+                }
                 let host = server
                     .network
                     .custom_relay_host
@@ -2229,6 +2674,7 @@ impl AppService {
                     .network
                     .custom_relay_bedrock_port
                     .unwrap_or(server.network.bedrock_port);
+                let webrtc_port = compute_webrtc_port(server.crossplay.bedrock_port);
                 let snap = TunnelStatus {
                     server_id: server.id.clone(),
                     mode: NetworkMode::CustomRelay,
@@ -2248,6 +2694,10 @@ impl AppService {
                     bedrock_transport: Some("Custom Relay UDP".into()),
                     direct_bedrock_host: None,
                     direct_bedrock_port: None,
+                    bedrock_nat_warning: None,
+                    bedrock_advertised_endpoints: initial_advertised,
+                    bedrock_webrtc_port: Some(webrtc_port),
+                    firewall_warning: None,
                 };
                 self.tunnel_snapshots
                     .write()
@@ -2259,12 +2709,78 @@ impl AppService {
         }
     }
 
+    /// Re-runs UPnP/NAT-PMP + STUN + IPv6 + local firewall probe on demand and refreshes Geyser
+    /// `advertise-addresses` (plus live `geyser reload` if the server is currently running).
+    pub async fn probe_server_nat(&self, server_id: &str) -> DomainResult<TunnelStatus> {
+        let server = self.require_server(server_id)?;
+        let bedrock = server
+            .crossplay
+            .enabled
+            .then_some(server.crossplay.bedrock_port);
+        let webrtc_port = compute_webrtc_port(server.crossplay.bedrock_port);
+
+        let report = discover_and_map_direct(server.network.java_port, bedrock).await;
+        let explicit_relay = self.resolve_explicit_bedrock_relay_str(&server).await;
+        let advertised = build_geyser_advertise_addresses(
+            Some(&report),
+            webrtc_port,
+            explicit_relay.as_deref(),
+        );
+
+        self.emit_nat_diagnostic_logs(server_id, &report, webrtc_port, &advertised)
+            .await;
+
+        if server.crossplay.enabled && server.crossplay.install_geyser {
+            let _ = sync_geyser_config_with_advertise(&server, &advertised);
+            if !advertised.is_empty() {
+                if let Some(handle) = self.running.read().await.get(server_id).cloned() {
+                    let _ = handle.send_command("geyser reload").await;
+                }
+            }
+        }
+
+        if let Some(auto_handle) = self.autonomous_tunnels.read().await.get(server_id).cloned() {
+            auto_handle.apply_nat_report(&report, advertised).await;
+            return Ok(auto_handle.status.read().await.clone());
+        }
+
+        let mut snap = self
+            .tunnel_snapshots
+            .read()
+            .await
+            .get(server_id)
+            .cloned()
+            .unwrap_or_else(|| build_idle_tunnel_status(&server));
+        let pub_ip = report.stun_public_ip.or(report.router_wan_ip);
+        snap.public_ip = pub_ip.map(|ip| ip.to_string());
+        snap.nat_type = Some(report.nat_topology.display_label().to_string());
+        snap.upnp_mapped =
+            report.java_tcp_mapped || report.bedrock_udp_mapped || report.webrtc_udp_mapped;
+        snap.direct_ipv6_endpoint = report
+            .global_ipv6
+            .map(|ip| format!("[{ip}]:{}", server.network.java_port));
+        snap.bedrock_webrtc_port = Some(webrtc_port);
+        snap.firewall_warning = detect_local_firewall_warning(webrtc_port);
+        snap.bedrock_advertised_endpoints = advertised.clone();
+        snap.bedrock_nat_warning = build_bedrock_nat_warning(&report, webrtc_port, &advertised);
+
+        self.tunnel_snapshots
+            .write()
+            .await
+            .insert(server_id.to_string(), snap.clone());
+        self.events.emit_tunnel_status(snap.clone());
+        Ok(snap)
+    }
+
     pub async fn stop_tunnel(&self, server_id: &str) -> DomainResult<()> {
         if let Some(auto_handle) = self.autonomous_tunnels.write().await.remove(server_id) {
             auto_handle.stop().await;
         }
         if let Some(handle) = self.tunnels.write().await.remove(server_id) {
             handle.stop().await;
+        }
+        if let Some(relay_handle) = self.bedrock_relays.write().await.remove(server_id) {
+            relay_handle.stop().await;
         }
         if let Ok(Some(server)) = self.repo.get_server(server_id) {
             if server.network.mode == NetworkMode::DirectUpnp {
@@ -3553,6 +4069,17 @@ impl AppService {
 }
 
 fn build_idle_tunnel_status(server: &ServerInstance) -> TunnelStatus {
+    let webrtc_port = compute_webrtc_port(server.crossplay.bedrock_port);
+    let advertised = server
+        .network
+        .bedrock_relay_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && server.network.bedrock_relay_mode != BedrockRelayMode::AutoP2p)
+        .map(|s| vec![s.to_string()])
+        .unwrap_or_default();
+    let fw_warn = detect_local_firewall_warning(webrtc_port);
+
     match server.network.mode {
         NetworkMode::AetherDirect => TunnelStatus {
             server_id: server.id.clone(),
@@ -3570,9 +4097,19 @@ fn build_idle_tunnel_status(server: &ServerInstance) -> TunnelStatus {
             nat_type: None,
             direct_java_endpoint: None,
             direct_ipv6_endpoint: None,
-            bedrock_transport: Some("Direct WebRTC P2P + RakNet".into()),
+            bedrock_transport: Some(match server.network.bedrock_relay_mode {
+                BedrockRelayMode::AutoP2p => "Direct WebRTC P2P + RakNet".into(),
+                BedrockRelayMode::PlayitUdpHybrid => {
+                    "Bedrock CGNAT Booster (Hybrid Playit UDP)".into()
+                }
+                BedrockRelayMode::CustomUdp => "Custom UDP Forward + Warden NXS".into(),
+            }),
             direct_bedrock_host: None,
             direct_bedrock_port: None,
+            bedrock_nat_warning: None,
+            bedrock_advertised_endpoints: advertised,
+            bedrock_webrtc_port: Some(webrtc_port),
+            firewall_warning: fw_warn,
         },
         NetworkMode::PlayitTunnel => TunnelStatus {
             server_id: server.id.clone(),
@@ -3593,6 +4130,10 @@ fn build_idle_tunnel_status(server: &ServerInstance) -> TunnelStatus {
             bedrock_transport: Some("Playit.gg UDP Tunnel".into()),
             direct_bedrock_host: None,
             direct_bedrock_port: None,
+            bedrock_nat_warning: None,
+            bedrock_advertised_endpoints: advertised,
+            bedrock_webrtc_port: Some(webrtc_port),
+            firewall_warning: None,
         },
         NetworkMode::DirectUpnp => TunnelStatus {
             server_id: server.id.clone(),
@@ -3613,6 +4154,10 @@ fn build_idle_tunnel_status(server: &ServerInstance) -> TunnelStatus {
             bedrock_transport: Some("Direct UDP + NetherNet P2P".into()),
             direct_bedrock_host: None,
             direct_bedrock_port: None,
+            bedrock_nat_warning: None,
+            bedrock_advertised_endpoints: advertised,
+            bedrock_webrtc_port: Some(webrtc_port),
+            firewall_warning: fw_warn,
         },
         NetworkMode::CustomRelay => {
             let host = server
@@ -3650,6 +4195,10 @@ fn build_idle_tunnel_status(server: &ServerInstance) -> TunnelStatus {
                 bedrock_transport: Some("Custom Relay UDP".into()),
                 direct_bedrock_host: None,
                 direct_bedrock_port: None,
+                bedrock_nat_warning: None,
+                bedrock_advertised_endpoints: advertised,
+                bedrock_webrtc_port: Some(webrtc_port),
+                firewall_warning: None,
             }
         }
     }

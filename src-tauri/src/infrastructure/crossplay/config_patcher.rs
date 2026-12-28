@@ -173,14 +173,30 @@ fn get_or_insert_mapping<'a>(map: &'a mut Mapping, key: &str) -> &'a mut Mapping
 }
 
 /// Patches GeyserMC YAML content using Geyser v2.13 (`config-version: 12`) native schema:
-/// - `bedrock.transport: both` so BOTH classic RakNet UDP (Playit.gg UDP, Android/iOS/PC Bedrock,
-///   non-Xbox clients) AND NetherNet WebRTC work simultaneously on non-colliding UDP ports.
+/// - `bedrock.transport: both` so BOTH classic RakNet UDP and NetherNet WebRTC work on non-colliding ports.
 /// - `java.auth-type`: `offline` for non-Xbox/cracked Bedrock + Xbox Bedrock, or `floodgate` for Xbox-only.
 pub fn patch_geyser_yaml(
     existing_yaml: &str,
     crossplay: &CrossPlayConfig,
     java_port: u16,
     is_plugin_platform: bool,
+) -> DomainResult<String> {
+    patch_geyser_yaml_with_advertise(existing_yaml, crossplay, java_port, is_plugin_platform, &[])
+}
+
+/// Patches GeyserMC YAML content with explicit `bedrock.signaling.advertise-addresses` support:
+/// - When `advertise_addresses` is non-empty (e.g. non-CGNAT UPnP Public IPv4, Playit Free UDP Booster,
+///   or Custom UDP Relay), writes `bedrock.signaling.advertise-addresses` and sets `stun-discovery: false`
+///   per Geyser/Warden official spec so Bedrock Cellular 4G/5G Symmetric NAT clients connect directly
+///   to the reachable UDP endpoint without `Door (InitialConnection-83)` failures.
+/// - When `advertise_addresses` is empty, removes any stale `advertise-addresses` key and enables
+///   `stun-discovery: true` + `advanced.nxs.assisted-joins: true` for automatic STUN P2P discovery.
+pub fn patch_geyser_yaml_with_advertise(
+    existing_yaml: &str,
+    crossplay: &CrossPlayConfig,
+    java_port: u16,
+    is_plugin_platform: bool,
+    advertise_addresses: &[String],
 ) -> DomainResult<String> {
     let mut root: Value = if existing_yaml.trim().is_empty() {
         Value::Mapping(Mapping::new())
@@ -210,6 +226,12 @@ pub fn patch_geyser_yaml(
         crossplay.bedrock_port.saturating_sub(100)
     };
 
+    let clean_advertise: Vec<String> = advertise_addresses
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
     // bedrock section
     {
         let bedrock = get_or_insert_mapping(root_map, "bedrock");
@@ -231,11 +253,19 @@ pub fn patch_geyser_yaml(
         bedrock.insert(Value::String("clone-remote-port".into()), Value::Bool(false));
 
         // Hybrid signaling runs BOTH built-in LAN/Direct signaling (:19132) AND anonymous
-        // Warden NXS external HTTPS signaling (*.wdn.gg:443) so Bedrock players worldwide
-        // connect directly peer-to-peer over WebRTC UDP via STUN with ZERO website login!
+        // Warden NXS external HTTPS signaling (*.wdn.gg:443).
         let signaling = get_or_insert_mapping(bedrock, "signaling");
         signaling.insert(Value::String("mode".into()), Value::String("hybrid".into()));
-        signaling.insert(Value::String("stun-discovery".into()), Value::Bool(true));
+        if clean_advertise.is_empty() {
+            signaling.remove(Value::String("advertise-addresses".into()));
+            signaling.insert(Value::String("stun-discovery".into()), Value::Bool(true));
+        } else {
+            signaling.insert(
+                Value::String("advertise-addresses".into()),
+                Value::Sequence(clean_advertise.into_iter().map(Value::String).collect()),
+            );
+            signaling.insert(Value::String("stun-discovery".into()), Value::Bool(false));
+        }
 
         let nxs = get_or_insert_mapping(signaling, "nxs");
         if !nxs.contains_key(Value::String("token".into())) {
@@ -584,29 +614,63 @@ pub fn patch_paper_world_defaults_yaml(existing_yaml: &str) -> DomainResult<Stri
     })
 }
 
+/// Patches and writes only Geyser's `config.yml` with the provided `advertise-addresses` list.
+/// Useful for hot-reloading Geyser (`geyser reload`) once a Bedrock UDP relay endpoint becomes active.
+pub fn sync_geyser_config_with_advertise(
+    server: &ServerInstance,
+    advertise_addresses: &[String],
+) -> DomainResult<()> {
+    if !(server.crossplay.enabled && server.crossplay.install_geyser) {
+        return Ok(());
+    }
+    let dir = Path::new(&server.server_dir);
+    let geyser_path = geyser_config_path(dir, server.engine);
+    if let Some(p) = geyser_path.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    let existing = if geyser_path.exists() {
+        std::fs::read_to_string(&geyser_path)?
+    } else {
+        String::new()
+    };
+    let patched = patch_geyser_yaml_with_advertise(
+        &existing,
+        &server.crossplay,
+        server.network.java_port,
+        server.engine.supports_plugins(),
+        advertise_addresses,
+    )?;
+    std::fs::write(&geyser_path, patched)?;
+    Ok(())
+}
+
 /// Writes/synchronizes all managed config files (`server.properties`, Geyser, Floodgate, ViaVersion, ViaBackwards, Paper).
 pub fn sync_all_server_configs(server: &ServerInstance, cpu_cores: usize) -> DomainResult<()> {
+    let explicit_advertise = server
+        .network
+        .bedrock_relay_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && server.network.bedrock_relay_mode
+                    != crate::domain::server::BedrockRelayMode::AutoP2p
+        })
+        .map(|s| vec![s.to_string()])
+        .unwrap_or_default();
+    sync_all_server_configs_with_advertise(server, cpu_cores, &explicit_advertise)
+}
+
+/// Writes/synchronizes all managed config files while injecting the given Geyser `advertise-addresses`.
+pub fn sync_all_server_configs_with_advertise(
+    server: &ServerInstance,
+    cpu_cores: usize,
+    advertise_addresses: &[String],
+) -> DomainResult<()> {
     let dir = Path::new(&server.server_dir);
     sync_server_properties(server)?;
 
-    if server.crossplay.enabled && server.crossplay.install_geyser {
-        let geyser_path = geyser_config_path(dir, server.engine);
-        if let Some(p) = geyser_path.parent() {
-            std::fs::create_dir_all(p)?;
-        }
-        let existing = if geyser_path.exists() {
-            std::fs::read_to_string(&geyser_path)?
-        } else {
-            String::new()
-        };
-        let patched = patch_geyser_yaml(
-            &existing,
-            &server.crossplay,
-            server.network.java_port,
-            server.engine.supports_plugins(),
-        )?;
-        std::fs::write(&geyser_path, patched)?;
-    }
+    sync_geyser_config_with_advertise(server, advertise_addresses)?;
 
     if server.crossplay.enabled && server.crossplay.install_floodgate {
         let fg_path = floodgate_config_path(dir, server.engine);

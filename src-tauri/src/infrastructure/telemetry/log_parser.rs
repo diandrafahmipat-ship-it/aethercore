@@ -27,6 +27,10 @@ pub enum ParsedLogSignal {
         host: String,
         port: u16,
     },
+    NetherNetCheckWarning {
+        region: String,
+        port: Option<u16>,
+    },
     FatalCrash(String),
 }
 
@@ -35,6 +39,17 @@ fn nethernet_endpoint_regex() -> Option<&'static Regex> {
     RE.get_or_init(|| {
         Regex::new(
             r"Registered with the external signaling service\.\s*Players can join at\s+(https?://)?([A-Za-z0-9._\-]+)(?::([0-9]{1,5}))?",
+        )
+        .ok()
+    })
+    .as_ref()
+}
+
+fn nethernet_check_warning_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"NXS:\s*IPv[46]\s+(?:assisted|direct)\s+connection check from\s+([A-Za-z0-9._\-]+)\s+failed(?:.*Check UDP port\s+([0-9]{1,5}))?",
         )
         .ok()
     })
@@ -229,6 +244,19 @@ pub fn parse_log_signal(
                     .unwrap_or(default_port);
                 return Some(ParsedLogSignal::NetherNetEndpoint { host, port });
             }
+        }
+    }
+
+    if let Some(re) = nethernet_check_warning_regex() {
+        if let Some(caps) = re.captures(clean_line) {
+            let region = caps
+                .get(1)
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_else(|| "remote".to_string());
+            let port = caps
+                .get(2)
+                .and_then(|m| m.as_str().parse::<u16>().ok());
+            return Some(ParsedLogSignal::NetherNetCheckWarning { region, port });
         }
     }
 

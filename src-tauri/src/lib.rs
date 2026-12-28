@@ -80,6 +80,7 @@ pub fn run() {
             commands::get_tunnel_status,
             commands::start_tunnel,
             commands::stop_tunnel,
+            commands::probe_server_nat,
             commands::check_server_ports,
             commands::suggest_free_ports,
             commands::list_installed_addons,
