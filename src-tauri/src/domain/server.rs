@@ -85,9 +85,10 @@ pub enum JvmPreset {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum NetworkMode {
-    PlayitTunnel,
+    AetherDirect,
     DirectUpnp,
     CustomRelay,
+    PlayitTunnel,
 }
 
 fn default_true() -> bool {
@@ -135,7 +136,7 @@ impl Default for CrossPlayConfig {
             online_mode: false,
             allow_cracked_bedrock: true,
             enforce_secure_profile: false,
-            network_compression_threshold: 256,
+            network_compression_threshold: 128,
         }
     }
 }
@@ -158,8 +159,8 @@ impl Default for PerformanceConfig {
             min_ram_mb: 2048,
             max_ram_mb: 4096,
             jvm_preset: JvmPreset::LowLatencyZgc,
-            view_distance: 14,
-            simulation_distance: 7,
+            view_distance: 10,
+            simulation_distance: 6,
             async_chunk_threads: None,
             custom_jvm_args: Vec::new(),
         }
@@ -184,7 +185,7 @@ pub struct NetworkConfig {
 impl Default for NetworkConfig {
     fn default() -> Self {
         Self {
-            mode: NetworkMode::PlayitTunnel,
+            mode: NetworkMode::AetherDirect,
             java_port: 25565,
             bedrock_port: 19132,
             playit_java_address: None,
@@ -193,7 +194,7 @@ impl Default for NetworkConfig {
             custom_relay_host: None,
             custom_relay_java_port: None,
             custom_relay_bedrock_port: None,
-            upnp_enabled: false,
+            upnp_enabled: true,
         }
     }
 }

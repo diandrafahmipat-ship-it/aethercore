@@ -579,7 +579,11 @@ fn viaversion_and_viabackwards_crafting_crash_patchers_and_modrinth_release_pref
     let paper: serde_yaml::Value = serde_yaml::from_str(&paper_yaml).unwrap();
     assert_eq!(
         paper["packet-limiter"]["all-packets"]["max-packet-rate"].as_f64(),
-        Some(1000.0)
+        Some(1500.0)
+    );
+    assert_eq!(
+        paper["chunk-loading-basic"]["player-max-chunk-send-rate"].as_f64(),
+        Some(60.0)
     );
 
     // Modrinth MUST pick stable `release` over newer `beta` SNAPSHOT build
@@ -778,6 +782,293 @@ fn click_guard_plugin_auto_deploys_valid_jar_and_respects_disable_flag() {
     assert!(!ensure_click_guard_plugin(&srv_dir, ServerEngine::Paper).unwrap());
     assert!(!jar_path.exists());
 }
+
+#[test]
+fn stun_nat_pmp_codecs_and_cgnat_ipv6_classifiers() {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use aethercore_lib::infrastructure::networking::nat::{
+        build_nat_pmp_map_request, build_stun_binding_request, is_global_unicast_ipv6,
+        is_private_or_cgnat_ipv4, parse_nat_pmp_map_response, parse_stun_binding_response,
+    };
+
+    // CGNAT & RFC 1918 vs true public IPv4
+    assert!(is_private_or_cgnat_ipv4(Ipv4Addr::new(100, 64, 12, 34)));
+    assert!(is_private_or_cgnat_ipv4(Ipv4Addr::new(100, 127, 255, 1)));
+    assert!(is_private_or_cgnat_ipv4(Ipv4Addr::new(192, 168, 1, 14)));
+    assert!(is_private_or_cgnat_ipv4(Ipv4Addr::new(10, 0, 0, 5)));
+    assert!(!is_private_or_cgnat_ipv4(Ipv4Addr::new(36, 79, 6, 87)));
+    assert!(!is_private_or_cgnat_ipv4(Ipv4Addr::new(1, 1, 1, 1)));
+
+    // Global unicast IPv6 (2000::/3) vs link-local / ULA / loopback
+    assert!(is_global_unicast_ipv6("2404:6800:4003:c04::64".parse::<Ipv6Addr>().unwrap()));
+    assert!(!is_global_unicast_ipv6("fe80::1".parse::<Ipv6Addr>().unwrap()));
+    assert!(!is_global_unicast_ipv6("fd12:3456:789a::1".parse::<Ipv6Addr>().unwrap()));
+    assert!(!is_global_unicast_ipv6(Ipv6Addr::LOCALHOST));
+
+    // RFC 5389 STUN Binding Request + XOR-MAPPED-ADDRESS response roundtrip
+    let tx_id = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    let req = build_stun_binding_request(tx_id);
+    assert_eq!(&req[0..2], &[0x00, 0x01]);
+    assert_eq!(&req[4..8], &0x2112_A442u32.to_be_bytes());
+    assert_eq!(&req[8..20], &tx_id);
+
+    let magic: u32 = 0x2112_A442;
+    let pub_ip = Ipv4Addr::new(36, 79, 6, 87);
+    let pub_port: u16 = 19232;
+    let xport = pub_port ^ ((magic >> 16) as u16);
+    let xip = u32::from(pub_ip) ^ magic;
+    let mut resp = Vec::new();
+    resp.extend_from_slice(&0x0101u16.to_be_bytes()); // Binding Response
+    resp.extend_from_slice(&12u16.to_be_bytes()); // attr total len
+    resp.extend_from_slice(&magic.to_be_bytes());
+    resp.extend_from_slice(&tx_id);
+    resp.extend_from_slice(&0x0020u16.to_be_bytes()); // XOR-MAPPED-ADDRESS
+    resp.extend_from_slice(&8u16.to_be_bytes());
+    resp.push(0x00);
+    resp.push(0x01); // IPv4
+    resp.extend_from_slice(&xport.to_be_bytes());
+    resp.extend_from_slice(&xip.to_be_bytes());
+
+    let parsed = parse_stun_binding_response(&resp, &tx_id).unwrap();
+    assert_eq!(*parsed.ip(), pub_ip);
+    assert_eq!(parsed.port(), pub_port);
+    assert!(parse_stun_binding_response(&resp, &[0u8; 12]).is_none());
+
+    // RFC 6886 NAT-PMP request & response
+    let pmp_req = build_nat_pmp_map_request(2, 25565, 25565, 7200);
+    assert_eq!(pmp_req[0], 0);
+    assert_eq!(pmp_req[1], 2);
+    assert_eq!(u16::from_be_bytes([pmp_req[4], pmp_req[5]]), 25565);
+
+    let mut pmp_resp = [0u8; 16];
+    pmp_resp[0] = 0;
+    pmp_resp[1] = 2 | 0x80;
+    pmp_resp[10..12].copy_from_slice(&25565u16.to_be_bytes());
+    assert_eq!(parse_nat_pmp_map_response(&pmp_resp, 2), Some(25565));
+    assert_eq!(parse_nat_pmp_map_response(&pmp_resp, 1), None);
+}
+
+#[test]
+fn quiclime_wire_framing_and_geyser_nethernet_hybrid_tuning() {
+    use aethercore_lib::infrastructure::networking::quiclime::{
+        decode_control_payload, encode_control_frame, encode_varint, QuiclimeClientbound,
+        QuiclimeServerbound,
+    };
+    use aethercore_lib::infrastructure::process::jvm_flags::build_jvm_flags;
+    use aethercore_lib::infrastructure::telemetry::log_parser::{
+        parse_log_signal, ParsedLogSignal,
+    };
+
+    // QUIClime VarInt & JSON control framing
+    assert_eq!(encode_varint(35), vec![35]);
+    assert_eq!(encode_varint(300), vec![0xAC, 0x02]);
+    let frame = encode_control_frame(&QuiclimeServerbound::RequestDomainAssignment).unwrap();
+    let expected_json = r#"{"kind":"request_domain_assignment"}"#;
+    assert_eq!(frame[0] as usize, expected_json.len());
+    assert_eq!(&frame[1..], expected_json.as_bytes());
+
+    let decoded = decode_control_payload(
+        br#"{"kind":"domain_assignment_complete","domain":"silver-falcon.e4mc.link"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        decoded,
+        QuiclimeClientbound::DomainAssignmentComplete {
+            domain: "silver-falcon.e4mc.link".to_string()
+        }
+    );
+
+    // Geyser hybrid NXS + low-latency compression & MTU + non-Xbox login validation
+    let cfg = CrossPlayConfig::default();
+    let geyser_yaml = patch_geyser_yaml("", &cfg, 25565, true).unwrap();
+    let gy: serde_yaml::Value = serde_yaml::from_str(&geyser_yaml).unwrap();
+    assert_eq!(gy["bedrock"]["signaling"]["mode"].as_str(), Some("hybrid"));
+    assert_eq!(gy["bedrock"]["signaling"]["stun-discovery"].as_bool(), Some(true));
+    assert_eq!(
+        gy["bedrock"]["signaling"]["nxs"]["endpoint"].as_str(),
+        Some("https://agent.warden.cloud")
+    );
+    assert_eq!(gy["advanced"]["bedrock"]["compression-level"].as_i64(), Some(2));
+    assert_eq!(gy["advanced"]["bedrock"]["mtu"].as_i64(), Some(1350));
+    assert_eq!(
+        gy["advanced"]["bedrock"]["validate-bedrock-login"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(gy["advanced"]["nxs"]["assisted-joins"].as_bool(), Some(true));
+
+    // JVM flags include tolerant 60s Paper keepalive
+    let flags = build_jvm_flags(&PerformanceConfig::default(), 25, 8192).unwrap();
+    assert!(flags.iter().any(|f| f == "-Dpaper.playerconnection.keepalive=60"));
+
+    // Log parser captures Geyser external NetherNet Warden registration URL cleanly
+    let sig = parse_log_signal(
+        "[05:13:31 INFO] Registered with the external signaling service. Players can join at https://gladsunset.wdn.gg (instance gs_a5489fba26424f1da78040e106c6de55).",
+        ".",
+        3000,
+    );
+    assert_eq!(
+        sig,
+        Some(ParsedLogSignal::NetherNetEndpoint {
+            host: "gladsunset.wdn.gg".to_string(),
+            port: 443,
+        })
+    );
+}
+
+#[test]
+fn app_service_migrates_legacy_playit_servers_to_aether_direct_once() {
+    use std::sync::Arc;
+    use aethercore_lib::application::app_service::AppService;
+    use aethercore_lib::application::events::NoopEventSink;
+    use aethercore_lib::domain::server::{NetworkConfig, NetworkMode};
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("aethercore.db");
+    let repo = SqliteRepository::open(&db_path).unwrap();
+
+    let mut legacy = make_test_server(&dir.path().join("srv"));
+    legacy.network = NetworkConfig {
+        mode: NetworkMode::PlayitTunnel,
+        ..NetworkConfig::default()
+    };
+    legacy.performance.view_distance = 14;
+    legacy.crossplay.network_compression_threshold = 256;
+    repo.upsert_server(&legacy).unwrap();
+    drop(repo);
+
+    // First AppService::initialize migrates PlayitTunnel -> AetherDirect + WAN anti-lag defaults
+    let svc = AppService::initialize(dir.path().to_path_buf(), Arc::new(NoopEventSink)).unwrap();
+    let migrated = svc.repo.get_server(&legacy.id).unwrap().unwrap();
+    assert_eq!(migrated.network.mode, NetworkMode::AetherDirect);
+    assert_eq!(migrated.performance.view_distance, 10);
+    assert_eq!(migrated.crossplay.network_compression_threshold, 128);
+
+    // If user later explicitly opts back into PlayitTunnel, subsequent startups MUST respect it
+    let mut opted_back = migrated;
+    opted_back.network.mode = NetworkMode::PlayitTunnel;
+    svc.repo.upsert_server(&opted_back).unwrap();
+    drop(svc);
+
+    let svc2 = AppService::initialize(dir.path().to_path_buf(), Arc::new(NoopEventSink)).unwrap();
+    let preserved = svc2.repo.get_server(&legacy.id).unwrap().unwrap();
+    assert_eq!(preserved.network.mode, NetworkMode::PlayitTunnel);
+}
+
+#[tokio::test]
+#[ignore = "Live internet test — run explicitly with -- --ignored --nocapture"]
+async fn live_quiclime_and_stun_end_to_end_verification() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::oneshot;
+
+    use aethercore_lib::infrastructure::networking::nat::probe_stun_nat;
+    use aethercore_lib::infrastructure::networking::quiclime::{
+        encode_varint, start_quiclime_tunnel,
+    };
+    use aethercore_lib::infrastructure::providers::http::HttpClient;
+
+    // 1. Live RFC 5389 STUN probe against Cloudflare & Google
+    let stun = probe_stun_nat()
+        .await
+        .expect("STUN probe should discover external IPv4");
+    println!(
+        "[LIVE STUN] external_ip={} port1={} port2={:?} cone={}",
+        stun.external_ip, stun.mapped_port_primary, stun.mapped_port_secondary, stun.endpoint_independent
+    );
+
+    // 2. Spin up a real local mock Minecraft TCP server speaking Status Handshake + JSON MOTD
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_port = listener.local_addr().unwrap().port();
+    let server_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 512];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            if n > 0 {
+                let motd_json = r#"{"description":{"text":"AetherNet Live E2E OK"}}"#;
+                let mut payload = vec![0x00u8]; // Status Response packet ID
+                payload.extend(encode_varint(motd_json.len() as u32));
+                payload.extend_from_slice(motd_json.as_bytes());
+                let mut packet = encode_varint(payload.len() as u32);
+                packet.extend(payload);
+                let _ = sock.write_all(&packet).await;
+                let _ = sock.flush().await;
+            }
+        }
+    });
+
+    // 3. Start our embedded pure-Rust QUIClime client (ZERO website, ZERO login!)
+    let http = HttpClient::new().unwrap();
+    let (dom_tx, dom_rx) = oneshot::channel::<(String, String, Option<u32>)>();
+    let dom_tx = Arc::new(tokio::sync::Mutex::new(Some(dom_tx)));
+    let dom_tx_c = Arc::clone(&dom_tx);
+
+    let handle = start_quiclime_tunnel(http, local_port, move |upd| {
+        if upd.active {
+            if let Some(domain) = upd.domain.clone() {
+                let tx_holder = Arc::clone(&dom_tx_c);
+                let edge = upd.edge_label.clone().unwrap_or_default();
+                let rtt = upd.rtt_ms;
+                tokio::spawn(async move {
+                    if let Some(tx) = tx_holder.lock().await.take() {
+                        let _ = tx.send((domain, edge, rtt));
+                    }
+                });
+            }
+        }
+    });
+
+    let (public_domain, edge_label, rtt_ms) = tokio::time::timeout(Duration::from_secs(20), dom_rx)
+        .await
+        .expect("Timed out waiting for live QUIClime domain")
+        .expect("Domain channel closed");
+
+    println!(
+        "[LIVE QUICLIME] Assigned public domain={} edge={} rtt={:?}ms",
+        public_domain, edge_label, rtt_ms
+    );
+    assert!(public_domain.contains('.'));
+
+    // 4. Connect from outside via public_domain:25565 with a real Minecraft Java Status Ping!
+    let t0 = Instant::now();
+    let mut client = TcpStream::connect((public_domain.as_str(), 25565))
+        .await
+        .expect("Should connect to live public QUIClime domain on port 25565");
+    client.set_nodelay(true).unwrap();
+
+    // Handshake packet (ID 0x00, protocol 777, server_address=public_domain, port=25565, next_state=1)
+    let mut hs = vec![0x00u8];
+    hs.extend(encode_varint(777));
+    hs.extend(encode_varint(public_domain.len() as u32));
+    hs.extend_from_slice(public_domain.as_bytes());
+    hs.extend_from_slice(&25565u16.to_be_bytes());
+    hs.extend(encode_varint(1)); // Status state
+    let mut hs_pkt = encode_varint(hs.len() as u32);
+    hs_pkt.extend(hs);
+    // Status Request packet (len=1, id=0x00)
+    hs_pkt.extend_from_slice(&[0x01, 0x00]);
+    client.write_all(&hs_pkt).await.unwrap();
+    client.flush().await.unwrap();
+
+    let mut resp_buf = vec![0u8; 512];
+    let n = tokio::time::timeout(Duration::from_secs(8), client.read(&mut resp_buf))
+        .await
+        .expect("Timed out waiting for end-to-end Minecraft status response")
+        .expect("Read failed");
+    let resp_str = String::from_utf8_lossy(&resp_buf[..n]);
+    println!(
+        "[LIVE E2E PASS] Roundtrip {}ms | Received through global QUIC tunnel: {}",
+        t0.elapsed().as_millis(),
+        resp_str
+    );
+    assert!(resp_str.contains("AetherNet Live E2E OK"));
+
+    handle.stop().await;
+    let _ = server_task.await;
+}
+
+
 
 
 

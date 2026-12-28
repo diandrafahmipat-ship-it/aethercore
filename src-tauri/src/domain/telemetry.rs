@@ -92,6 +92,20 @@ pub struct TunnelStatus {
     pub public_ip: Option<String>,
     pub upnp_mapped: bool,
     pub message: String,
+    #[serde(default)]
+    pub relay_region: Option<String>,
+    #[serde(default)]
+    pub nat_type: Option<String>,
+    #[serde(default)]
+    pub direct_java_endpoint: Option<String>,
+    #[serde(default)]
+    pub direct_ipv6_endpoint: Option<String>,
+    #[serde(default)]
+    pub bedrock_transport: Option<String>,
+    #[serde(default)]
+    pub direct_bedrock_host: Option<String>,
+    #[serde(default)]
+    pub direct_bedrock_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,6 +1,6 @@
 [package]
 name = "aethercore"
-version = "1.0.7"
+version = "1.0.8"
 description = "AetherCore — Cross-Platform 24/7 Minecraft Universal Server Studio"
 authors = ["AetherCore Engineering"]
 edition = "2021"
@@ -25,6 +25,9 @@ serde_yaml = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
 futures-util = "0.3"
 bytes = "1"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+webpki-roots = "1"
 
 sha2 = "0.10"
 hex = "0.4"

@@ -17,6 +17,8 @@ pub fn build_jvm_flags(
         "-Dfile.encoding=UTF-8".to_string(),
         "-Dterminal.jline=false".to_string(),
         "-Dterminal.ansi=true".to_string(),
+        "-Dpaper.playerconnection.keepalive=60".to_string(),
+        "-Djava.net.preferIPv4Stack=false".to_string(),
     ];
 
     match perf.jvm_preset {

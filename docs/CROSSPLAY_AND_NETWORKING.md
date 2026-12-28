@@ -1,6 +1,6 @@
-# Universal Cross-Play & Public Networking Guide
+# Universal Cross-Play & Autonomous Public Networking Guide
 
-AetherCore is engineered so **Java Edition (PC)**, **Bedrock Edition (Android, iOS, Windows, Console)**, and **third-party / Rust protocol clients (such as Horizon)** play together inside the exact same world with **zero VPN software on players' devices**.
+AetherCore is engineered so **Java Edition (PC)**, **Bedrock Edition (Android, iOS, Windows, Console)**, and **third-party / Rust protocol clients (such as Horizon)** play together inside the exact same world — **across Wi-Fi networks and internationally, with ZERO website login and ZERO client VPN**.
 
 ---
 
@@ -10,50 +10,44 @@ When the **Universal Cross-Play Preset** is enabled during server creation (defa
 
 | Component | Role | Managed Config Path |
 |---|---|---|
-| **GeyserMC** | Translates Bedrock UDP (RakNet) packets to Java protocol | `plugins/Geyser-Spigot/config.yml` (or `config/Geyser-Fabric/config.yml`) |
+| **GeyserMC (v2.13+)** | Translates Bedrock UDP (RakNet + NetherNet WebRTC P2P) to Java protocol | `plugins/Geyser-Spigot/config.yml` (or `config/Geyser-Fabric/config.yml`) |
 | **Floodgate** | Allows Bedrock players to join without owning a Java account | `plugins/floodgate/config.yml` |
 | **ViaVersion + ViaBackwards + ViaRewind** | Allows older and newer Minecraft clients to connect to your base server version (auto-healed to STABLE releases) | `plugins/ViaVersion/config.yml`, `plugins/ViaBackwards/config.yml` |
 | **AetherCoreClickGuard** | Bundled Netty guard that rescues malformed `container_click` crafting/inventory packets before `PacketDecoder` can kick players | Auto-deployed (`plugins/AetherCoreClickGuard.jar`) |
 | **SkinsRestorer** | Displays skins properly for Bedrock, offline, and custom/Rust clients | Automatic |
 | **Chunky** | Pre-generates world chunks so far-apart players never trigger CPU spikes | Controlled directly from UI |
 
-### GeyserMC & Floodgate Topology Synchronization (Geyser v2.13 / Config v12)
-AetherCore automatically patches Geyser's `config.yml` using the native v12 schema so handshake failures never happen:
-- `bedrock.port`: synced to your conflict-free UDP port (default `19132`, automatically shifted if occupied by another server).
-- `bedrock.transport`: `both` — enables **BOTH classic RakNet UDP** (for Android/iOS/PC Bedrock, non-Xbox clients, and Playit.gg UDP tunnels) AND **modern NetherNet WebRTC** (bound cleanly on `bedrock.webrtc-port = port + 100`).
-- `bedrock.clone-remote-port`: `false` (explicit port control).
-- `java.address` / `java.port`: synced to `127.0.0.1` and the server's active Java TCP port.
-- `java.auth-type`: `offline` by default when `allowCrackedBedrock` is enabled and `onlineMode` is disabled (allows **non-Xbox/cracked Bedrock mobile/PC**, **Xbox Bedrock**, **TLauncher/non-premium Java**, and **Rust clients** in one world), or `floodgate` when Xbox Live verification is explicitly required.
-- `floodgate/config.yml` -> `username-prefix`: `.` (customizable in **Config & Engine**).
+### GeyserMC & Floodgate Low-Latency Topology (Geyser v2.13 / Config v12)
+AetherCore automatically patches Geyser's `config.yml` for **zero-website direct WebRTC P2P** and **anti-lag WAN stability**:
+- `bedrock.port`: synced to your conflict-free UDP port (default `19132`).
+- `bedrock.transport`: `both` — enables **BOTH classic RakNet UDP** (`19132`) AND **NetherNet WebRTC UDP** (`bedrock.webrtc-port = port + 100`).
+- `bedrock.signaling.mode`: `hybrid` + `stun-discovery: true` + `nxs.endpoint: https://agent.warden.cloud` (`token: ''`) — enables **BOTH** built-in local/direct signaling (`:19132`) AND anonymous external HTTPS signaling (`*.wdn.gg:443`) so Bedrock players worldwide connect **directly peer-to-peer over WebRTC UDP** (0 relay hops for gameplay, 0 website login).
+- `advanced.bedrock.compression-level: 2` — drastically cuts Bedrock encode/decode CPU latency vs. default `6`.
+- `advanced.bedrock.mtu: 1350` — avoids UDP packet fragmentation drops over PPPoE (`1492`) and CGNAT ISP links.
+- `advanced.bedrock.validate-bedrock-login: false` (when `allowCrackedBedrock && !onlineMode`) — allows **both Xbox and non-Xbox/cracked Bedrock** over NetherNet & RakNet.
+- `advanced.nxs.assisted-joins: true` — enables ICE assist for players behind strict cellular 4G/5G NATs.
 
-### Non-Premium (TLauncher / Cracked), Non-Xbox Bedrock & Rust Client Compatibility (e.g., Horizon)
-To guarantee every launcher version and account type connects smoothly without version switching or false-positive kicks:
-- `online-mode=false` (default ON for non-premium / TLauncher / non-Xbox Bedrock support; toggleable anytime in **Config & Engine**)
-- `enforce-secure-profile=false` (prevents chat signature kicks on TLauncher, older versions, and Rust clients)
-- `prevent-proxy-connections=false` (prevents Geyser/Playit/relay false-positive disconnects)
-- `network-compression-threshold=256` (safe packet framing across Java/Bedrock/Rust clients)
-- Optional **AuthMeReloaded** (`/register` & `/login`) can be enabled directly in the server wizard or **Mods & Plugins** tab for extra nickname protection on public non-premium servers.
+### Ultra-Low-Latency & Anti-Disconnect Home WAN Tuning
+- `server.properties`: `use-native-transport=true`, `network-compression-threshold=128`, `entity-broadcast-range-percentage=85`, `sync-chunk-writes=false`.
+- `config/paper-global.yml`: `chunk-loading-basic.player-max-chunk-send-rate: 60.0` (eliminates home Wi-Fi/ISP upload bufferbloat spikes during login/teleport), `packet-limiter.all-packets.max-packet-rate: 1500.0`.
+- JVM flags: `-Dpaper.playerconnection.keepalive=60` (prevents false timeout kicks during brief WAN/overseas jitter).
 
 ---
 
-## 2. Public Connectivity Modes (Zero Client VPN)
+## 2. Public Connectivity Modes (Zero Website · Zero Client VPN)
 
-### Mode 1: Playit.gg Public Tunnel (Default — Works Behind CGNAT)
-1. Start your server (or click **Start Tunnel** under **Network & Players**).
-2. AetherCore downloads the native `playit` binary for your OS/CPU and launches it with a per-server secret file (`.aethercore/playit.toml`).
-3. **First-time setup (30 seconds):**
-   - Click the amber **Open Playit.gg First-Time Claim Link** button in the dashboard.
-   - Sign in (or create a free Playit.gg account) and add two tunnels pointing to this agent:
-     - **Minecraft Java (TCP)** -> Local Port `25565` (your Java TCP port)
-     - **Minecraft Bedrock (UDP)** -> Local Port `19132` (your Bedrock UDP port, e.g., `19132` or `25579`)
-   - Save the generated public addresses in **Network & Players** (or let AetherCore auto-detect them from agent output).
-4. Share the **Connection Share Card** with friends!
+### Mode 1: AetherNet Mandiri (`aether-direct` — Default, Zero Website)
+Works **100% autonomously inside AetherCore** with **no website signup, no browser claim link, and no VPN on players' devices**:
+1. **Direct Router Port Mapping & NAT Discovery:** Automatically attempts **UPnP IGD** + **RFC 6886 NAT-PMP** (Java TCP, Bedrock UDP, Bedrock TCP signaling, and Bedrock WebRTC UDP with 25-minute 24/7 lease renewal), runs pure-Rust **RFC 5389 STUN** (`stun.cloudflare.com` + `stun.l.google.com`) to classify NAT/CGNAT, and discovers **Global IPv6** (`2000::/3`).
+2. **Java / TLauncher / Rust Global Edge (Embedded Rust QUIClime):** Benchmarks global QUIC edges (`sg.e4mc.link` Singapore, `ap.e4mc.link`, `jp.e4mc.link`, `eu.e4mc.link`, `na.e4mc.link` + broker) in parallel and automatically connects over **QUIC/UDP** to the strictly lowest-latency edge (e.g., ~15–30ms Singapore for Southeast Asia), issuing a clean port-free `*.e4mc.link` domain with `TCP_NODELAY` proxying and automatic 24/7 reconnect.
+3. **Bedrock HP / PC Direct WebRTC P2P:** Geyser's hybrid NXS signaling publishes an instant `*.wdn.gg` (`Port 443`) address directly on the Connection Share Card — gameplay traffic flows peer-to-peer over WebRTC UDP (STUN hole-punched, zero relay latency!).
+4. **LAN 1 Wi-Fi (1 ms):** Always shown right below for same-Wi-Fi players.
 
-### Mode 2: Direct / Auto-UPnP IGD
-For users with a public IPv4 address (non-CGNAT) and a UPnP-enabled router:
-- Select **Direct / Auto-UPnP** in **Network & Players**.
-- AetherCore automatically maps both TCP (`javaPort`) and UDP (`bedrockPort`) on your gateway router and unmaps them cleanly when stopped.
+### Mode 2: Direct IPv4 / IPv6 Only (`direct-upnp` — 0 Relay)
+Maps ports via UPnP IGD / NAT-PMP and exposes your Direct Public IPv4 (when not behind ISP CGNAT) or Global IPv6 directly with zero intermediate hops.
 
-### Mode 3: Custom Relay / FRP / VPS
-For advanced users running an FRP/Nginx/Velocity relay on a VPS:
-- Select **Custom Relay**, enter your external domain/IP and forwarded Java TCP + Bedrock UDP ports, and AetherCore updates the Connection Share Card accordingly.
+### Mode 3: Custom Relay / FRP / VPS (`custom-relay`)
+For advanced users running their own FRP/Nginx/Velocity relay on a VPS.
+
+### Mode 4: Playit.gg (`playit-tunnel` — Optional Legacy)
+Available if you prefer managing static tunnel addresses through your Playit.gg web dashboard.

@@ -80,6 +80,7 @@ impl RunningServerHandle {
 pub trait RunnerObserver: Send + Sync + 'static {
     fn on_log(&self, line: ConsoleLogLine);
     fn on_status_change(&self, server_id: &str, status: ServerStatus);
+    fn on_nethernet_endpoint(&self, _server_id: &str, _host: String, _port: u16) {}
     fn on_process_exit(
         &self,
         server_id: &str,
@@ -388,6 +389,9 @@ async fn process_output_line(
                     eta: "00:00:00".to_string(),
                     running: false,
                 });
+            }
+            ParsedLogSignal::NetherNetEndpoint { host, port } => {
+                observer.on_nethernet_endpoint(&handle.server_id, host, port);
             }
             ParsedLogSignal::FatalCrash(msg) => {
                 *fatal_reason.lock().await = Some(msg);

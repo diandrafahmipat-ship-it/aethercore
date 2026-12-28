@@ -11,7 +11,7 @@ Provides the primary Overview & Live Console workspace: Connection Share Card, r
 - Uses `@tanstack/react-virtual` for smooth rendering of thousands of log rows, `api` (`sendConsoleCommand`, `exportConsoleLogs`, `startChunkyPregen`, `cancelChunkyPregen`), `soundEngine`, and `useStudioStore`.
 
 ## 4. Key Invariants & Edge Cases
-- Connection Share Card clearly separates **Java / Rust Client (Horizon)** (`host:port`) from **Bedrock (Mobile/PC)** (`host` + `UDP port`) with 1-click clipboard copy.
+- Connection Share Card defaults to **AetherNet Mandiri (Zero-Website)** — showing **Java / TLauncher / Rust (Public Global)** (`*.e4mc.link` or Direct IPv4), **Bedrock HP / PC (Direct P2P Global)** (`*.wdn.gg` Port `443` via WebRTC P2P), live Edge RTT + NAT badges, and compact 1-click **LAN 1 Wi-Fi (1 ms)** / Direct IPv4 / Direct IPv6 copy pills with zero Playit.gg claim clutter unless legacy Playit mode is explicitly chosen.
 - Console supports level filters (`ALL`, `INFO`, `WARN`, `ERROR`), text search, follow-tail toggle, Arrow Up/Down command history, 1-click **Salin Semua Log** / **Salin Error**, and file export without freezing the UI.
 
 ## 5. File Map

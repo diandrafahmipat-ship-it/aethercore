@@ -19,7 +19,7 @@ export type ServerStatus =
 
 export type JvmPreset = 'low-latency-zgc' | 'balanced-aikars' | 'low-ram-laptop';
 
-export type NetworkMode = 'playit-tunnel' | 'direct-upnp' | 'custom-relay';
+export type NetworkMode = 'aether-direct' | 'direct-upnp' | 'custom-relay' | 'playit-tunnel';
 
 export type BackupFormat = 'tar-zst' | 'zip';
 
@@ -411,6 +411,13 @@ export interface TunnelStatus {
   publicIp: string | null;
   upnpMapped: boolean;
   message: string;
+  relayRegion?: string | null;
+  natType?: string | null;
+  directJavaEndpoint?: string | null;
+  directIpv6Endpoint?: string | null;
+  bedrockTransport?: string | null;
+  directBedrockHost?: string | null;
+  directBedrockPort?: number | null;
 }
 
 export interface PortCheckReport {

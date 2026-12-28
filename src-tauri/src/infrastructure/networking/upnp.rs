@@ -11,13 +11,17 @@ pub struct UpnpLeaseResult {
     pub external_ip: String,
     pub java_tcp_mapped: bool,
     pub bedrock_udp_mapped: bool,
+    pub bedrock_tcp_mapped: bool,
+    pub webrtc_udp_mapped: bool,
 }
 
-fn detect_local_ipv4() -> DomainResult<std::net::Ipv4Addr> {
+pub fn detect_local_ipv4() -> DomainResult<std::net::Ipv4Addr> {
     let sock = UdpSocket::bind("0.0.0.0:0")
         .map_err(|e| DomainError::Network(format!("Failed binding probe socket: {e}")))?;
-    sock.connect("8.8.8.8:80")
-        .map_err(|e| DomainError::Network(format!("Failed detecting default route IP: {e}")))?;
+    if sock.connect("1.1.1.1:80").is_err() {
+        sock.connect("8.8.8.8:80")
+            .map_err(|e| DomainError::Network(format!("Failed detecting default route IP: {e}")))?;
+    }
     match sock
         .local_addr()
         .map_err(|e| DomainError::Network(format!("Failed reading local socket address: {e}")))?
@@ -30,7 +34,17 @@ fn detect_local_ipv4() -> DomainResult<std::net::Ipv4Addr> {
     }
 }
 
-/// Attempts automatic UPnP IGD port mapping for both Java TCP and Bedrock UDP ports.
+/// Computes the dedicated Geyser NetherNet WebRTC UDP port matching `config_patcher::patch_geyser_yaml`.
+pub fn compute_webrtc_port(bedrock_port: u16) -> u16 {
+    if bedrock_port <= 65435 {
+        bedrock_port + 100
+    } else {
+        bedrock_port.saturating_sub(100)
+    }
+}
+
+/// Attempts automatic UPnP IGD port mapping for Java TCP, Bedrock RakNet UDP,
+/// Bedrock NetherNet built-in HTTP signaling TCP, and Bedrock WebRTC UDP ports.
 pub async fn map_upnp_ports(
     java_port: u16,
     bedrock_port: Option<u16>,
@@ -63,26 +77,58 @@ pub async fn map_upnp_ports(
         .await
         .is_ok();
 
-    let bedrock_udp_mapped = if let Some(bport) = bedrock_port {
+    let mut bedrock_udp_mapped = false;
+    let mut bedrock_tcp_mapped = false;
+    let mut webrtc_udp_mapped = false;
+
+    if let Some(bport) = bedrock_port {
         let bedrock_addr = SocketAddr::new(IpAddr::V4(local_ip), bport);
-        gateway
+        bedrock_udp_mapped = gateway
             .add_port(
                 PortMappingProtocol::UDP,
                 bport,
                 bedrock_addr,
                 7200,
-                "AetherCore Minecraft Bedrock",
+                "AetherCore Bedrock RakNet UDP",
             )
             .await
-            .is_ok()
-    } else {
-        false
-    };
+            .is_ok();
+
+        if bport != java_port {
+            bedrock_tcp_mapped = gateway
+                .add_port(
+                    PortMappingProtocol::TCP,
+                    bport,
+                    bedrock_addr,
+                    7200,
+                    "AetherCore Bedrock Signaling TCP",
+                )
+                .await
+                .is_ok();
+        }
+
+        let webrtc_port = compute_webrtc_port(bport);
+        if webrtc_port != bport {
+            let webrtc_addr = SocketAddr::new(IpAddr::V4(local_ip), webrtc_port);
+            webrtc_udp_mapped = gateway
+                .add_port(
+                    PortMappingProtocol::UDP,
+                    webrtc_port,
+                    webrtc_addr,
+                    7200,
+                    "AetherCore Bedrock WebRTC UDP",
+                )
+                .await
+                .is_ok();
+        }
+    }
 
     Ok(UpnpLeaseResult {
         external_ip,
         java_tcp_mapped,
         bedrock_udp_mapped,
+        bedrock_tcp_mapped,
+        webrtc_udp_mapped,
     })
 }
 
@@ -100,6 +146,17 @@ pub async fn unmap_upnp_ports(java_port: u16, bedrock_port: Option<u16>) {
             let _ = gateway
                 .remove_port(PortMappingProtocol::UDP, bport)
                 .await;
+            if bport != java_port {
+                let _ = gateway
+                    .remove_port(PortMappingProtocol::TCP, bport)
+                    .await;
+            }
+            let webrtc_port = compute_webrtc_port(bport);
+            if webrtc_port != bport {
+                let _ = gateway
+                    .remove_port(PortMappingProtocol::UDP, webrtc_port)
+                    .await;
+            }
         }
     }
 }

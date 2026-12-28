@@ -23,7 +23,22 @@ pub enum ParsedLogSignal {
     ChunkyDone {
         world: String,
     },
+    NetherNetEndpoint {
+        host: String,
+        port: u16,
+    },
     FatalCrash(String),
+}
+
+fn nethernet_endpoint_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"Registered with the external signaling service\.\s*Players can join at\s+(https?://)?([A-Za-z0-9._\-]+)(?::([0-9]{1,5}))?",
+        )
+        .ok()
+    })
+    .as_ref()
 }
 
 fn ansi_regex() -> Option<&'static Regex> {
@@ -196,6 +211,24 @@ pub fn parse_log_signal(
                 .map(|m| m.as_str().to_string())
                 .unwrap_or_else(|| "world".to_string());
             return Some(ParsedLogSignal::ChunkyDone { world });
+        }
+    }
+
+    if let Some(re) = nethernet_endpoint_regex() {
+        if let Some(caps) = re.captures(clean_line) {
+            if let Some(host) = caps.get(2).map(|m| m.as_str().trim_end_matches('.').to_string()) {
+                let scheme = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let default_port = if scheme.eq_ignore_ascii_case("http://") {
+                    80
+                } else {
+                    443
+                };
+                let port = caps
+                    .get(3)
+                    .and_then(|m| m.as_str().parse::<u16>().ok())
+                    .unwrap_or(default_port);
+                return Some(ParsedLogSignal::NetherNetEndpoint { host, port });
+            }
         }
     }
 

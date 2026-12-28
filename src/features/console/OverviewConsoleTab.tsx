@@ -101,25 +101,41 @@ export function OverviewConsoleTab({ server }: OverviewConsoleTabProps) {
     }
   }, [filteredLogs.length, autoScroll, virtualizer]);
 
+  const isAutonomousMode = server.instance.network.mode === 'aether-direct';
+  const isLegacyPlayit = server.instance.network.mode === 'playit-tunnel';
+
   const publicJavaEndpoint =
-    tunnel?.javaEndpoint ?? server.instance.network.playitJavaAddress ?? null;
-  const hasPublicEndpoint = Boolean(
+    tunnel?.javaEndpoint ??
+    (isLegacyPlayit ? server.instance.network.playitJavaAddress : null) ??
+    null;
+  const hasPublicJava = Boolean(
     publicJavaEndpoint &&
       !publicJavaEndpoint.startsWith('localhost') &&
       !publicJavaEndpoint.startsWith('127.0.0.1'),
   );
 
+  const publicBedrockHost =
+    tunnel?.bedrockHost ??
+    (isLegacyPlayit ? server.instance.network.playitBedrockAddress : null) ??
+    null;
+  const hasPublicBedrock = Boolean(
+    publicBedrockHost &&
+      publicBedrockHost !== 'localhost' &&
+      publicBedrockHost !== '127.0.0.1',
+  );
+  const hasPublicEndpoint = hasPublicJava || hasPublicBedrock;
+
   const localHostDisplay = lanIp ?? 'localhost';
   const javaEndpoint =
     publicJavaEndpoint ?? `${localHostDisplay}:${server.instance.network.javaPort}`;
-  const bedrockHost =
-    tunnel?.bedrockHost ??
-    server.instance.network.playitBedrockAddress ??
-    localHostDisplay;
+  const bedrockHost = publicBedrockHost ?? localHostDisplay;
   const bedrockPort =
-    tunnel?.bedrockPort ??
-    server.instance.network.playitBedrockPort ??
+    (hasPublicBedrock ? tunnel?.bedrockPort : null) ??
+    (isLegacyPlayit ? server.instance.network.playitBedrockPort : null) ??
     server.instance.crossplay.bedrockPort;
+  const isNetherNetP2p =
+    hasPublicBedrock &&
+    (bedrockPort === 443 || (tunnel?.bedrockTransport ?? '').includes('WebRTC'));
 
   const copyText = async (key: string, value: string) => {
     const ok = await copyTextWithFallback(value);
@@ -215,7 +231,7 @@ export function OverviewConsoleTab({ server }: OverviewConsoleTabProps) {
     <div className="flex flex-col gap-4 h-full min-h-0">
       {/* Connection Share Card */}
       <section className="panel p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div className="space-y-1">
+        <div className="space-y-1.5 min-w-0">
           <div className="flex flex-wrap items-center gap-2">
             <Wifi
               className={`h-4 w-4 ${hasPublicEndpoint && tunnel?.active ? 'text-emerald-400' : 'text-amber-400'}`}
@@ -226,37 +242,105 @@ export function OverviewConsoleTab({ server }: OverviewConsoleTabProps) {
             <span
               className={`px-2 py-0.5 rounded text-[10.5px] font-mono ${
                 hasPublicEndpoint && tunnel?.active
-                  ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
-                  : tunnel?.claimUrl
+                  ? 'bg-emerald-500/12 text-emerald-400 border border-emerald-500/25'
+                  : isLegacyPlayit && tunnel?.claimUrl
                     ? 'bg-amber-500/12 text-amber-300 border border-amber-500/25'
                     : 'bg-[#1B1E25] text-[#9CA3AF] border border-white/[0.07]'
               }`}
             >
               {hasPublicEndpoint && tunnel?.active
-                ? 'Public Tunnel Online'
-                : tunnel?.claimUrl
-                  ? 'Perlu Klaim Playit.gg (Akses Publik)'
-                  : lanIp
-                    ? 'Lokal & 1 Wi-Fi (LAN)'
-                    : server.instance.network.mode}
+                ? isAutonomousMode
+                  ? 'AetherNet Mandiri Online'
+                  : 'Public Online'
+                : isLegacyPlayit && tunnel?.claimUrl
+                  ? 'Perlu Klaim Playit.gg'
+                  : isAutonomousMode
+                    ? server.status === 'online' || server.status === 'starting'
+                      ? 'Menghubungkan Node Tercepat...'
+                      : 'AetherNet Mandiri (Siap)'
+                    : lanIp
+                      ? 'Lokal & 1 Wi-Fi (LAN)'
+                      : server.instance.network.mode}
             </span>
+            {tunnel?.relayRegion && (
+              <span className="px-2 py-0.5 rounded text-[10.5px] font-mono bg-emerald-500/[0.07] text-emerald-300 border border-emerald-500/20">
+                {tunnel.relayRegion}
+                {tunnel.latencyMs !== null && tunnel.latencyMs !== undefined
+                  ? ` · ${tunnel.latencyMs} ms`
+                  : ''}
+              </span>
+            )}
+            {tunnel?.natType && (
+              <span className="px-2 py-0.5 rounded text-[10.5px] font-mono bg-[#0E1014] text-[#9CA3AF] border border-white/[0.07]">
+                {tunnel.natType}
+              </span>
+            )}
             <span className="px-2 py-0.5 rounded text-[10.5px] font-mono tabular-nums bg-[#0E1014] text-[#9CA3AF] border border-white/[0.07]">
               Bind TCP :{server.instance.network.javaPort} · UDP :{server.instance.crossplay.bedrockPort}
             </span>
-            {tunnel?.latencyMs !== null && tunnel?.latencyMs !== undefined && (
-              <span className="text-[11px] font-mono tabular-nums text-emerald-400">
-                {tunnel.latencyMs} ms
-              </span>
-            )}
           </div>
           <p className="text-xs text-[#9CA3AF]">
             {hasPublicEndpoint
-              ? 'Alamat publik siap dibagikan ke teman lintas wilayah — tanpa VPN/Hamachi di HP maupun PC.'
-              : tunnel?.claimUrl
-                ? `Klik Claim Link di bawah untuk membuat alamat publik Playit.gg (arahkan ke TCP :${server.instance.network.javaPort} & UDP :${server.instance.crossplay.bedrockPort}). Sementara itu, teman 1 Wi-Fi bisa langsung masuk lewat alamat LAN.`
-                : `Port lokal otomatis anti-bentrok (TCP :${server.instance.network.javaPort} / UDP :${server.instance.crossplay.bedrockPort}). Nyalakan server untuk mengaktifkan Playit.gg Public Tunnel.`}
+              ? isAutonomousMode
+                ? '100% Mandiri tanpa website/login — teman dari luar Wi-Fi & luar negeri bisa langsung masuk. Bedrock berjalan Direct WebRTC P2P (0 relay gameplay).'
+                : 'Alamat publik siap dibagikan ke teman lintas wilayah — tanpa VPN/Hamachi di HP maupun PC.'
+              : isLegacyPlayit && tunnel?.claimUrl
+                ? `Klik Claim Link di bawah untuk menghubungkan Playit.gg, atau pindah ke mode AetherNet Mandiri (tanpa website) di tab Network.`
+                : `Mode AetherNet Mandiri (Zero-Website) akan otomatis mencari node QUIC tercepat + Direct WebRTC P2P saat server dinyalakan.`}
           </p>
-          {tunnel?.claimUrl && (
+          {/* Compact 1-click LAN & Direct IPv4/IPv6 helper pills */}
+          {(lanIp || tunnel?.directJavaEndpoint || tunnel?.directIpv6Endpoint) && (
+            <div className="pt-0.5 flex flex-wrap items-center gap-2 text-[11px] font-mono">
+              {lanIp && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void copyText('lan-java', `${lanIp}:${server.instance.network.javaPort}`)
+                  }
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#0E1014] hover:bg-white/[0.06] text-[#9CA3AF] hover:text-[#F3F4F6] border border-white/[0.07] transition-colors cursor-pointer"
+                  title="Salin alamat 1 Wi-Fi (LAN 1ms)"
+                >
+                  <span>LAN 1 Wi-Fi: {lanIp}:{server.instance.network.javaPort}</span>
+                  {copiedKey === 'lan-java' ? (
+                    <Check className="h-3 w-3 text-emerald-400" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                </button>
+              )}
+              {tunnel?.directJavaEndpoint && tunnel.directJavaEndpoint !== javaEndpoint && (
+                <button
+                  type="button"
+                  onClick={() => void copyText('direct-v4', tunnel.directJavaEndpoint!)}
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-emerald-500/[0.08] hover:bg-emerald-500/15 text-emerald-300 border border-emerald-500/20 transition-colors cursor-pointer"
+                  title="Salin alamat Direct Public IPv4 (0 Relay)"
+                >
+                  <span>Direct IPv4 (0-Relay): {tunnel.directJavaEndpoint}</span>
+                  {copiedKey === 'direct-v4' ? (
+                    <Check className="h-3 w-3 text-emerald-400" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                </button>
+              )}
+              {tunnel?.directIpv6Endpoint && (
+                <button
+                  type="button"
+                  onClick={() => void copyText('direct-v6', tunnel.directIpv6Endpoint!)}
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#0E1014] hover:bg-white/[0.06] text-[#9CA3AF] hover:text-[#F3F4F6] border border-white/[0.07] transition-colors cursor-pointer"
+                  title="Salin alamat Direct Public IPv6 (0 Relay)"
+                >
+                  <span>Direct IPv6</span>
+                  {copiedKey === 'direct-v6' ? (
+                    <Check className="h-3 w-3 text-emerald-400" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                </button>
+              )}
+            </div>
+          )}
+          {isLegacyPlayit && tunnel?.claimUrl && (
             <div className="pt-1 flex flex-wrap items-center gap-2">
               <Button
                 variant="amber"
@@ -273,13 +357,13 @@ export function OverviewConsoleTab({ server }: OverviewConsoleTabProps) {
           )}
         </div>
 
-        <div className="flex flex-wrap items-stretch gap-2.5">
+        <div className="flex flex-wrap items-stretch gap-2.5 shrink-0">
           {/* Java / Rust Client Card */}
-          <div className="panel-elevated px-3 py-2 flex items-center gap-3 min-w-[230px]">
+          <div className="panel-elevated px-3 py-2 flex items-center gap-3 min-w-[235px]">
             <TerminalIcon className="h-4 w-4 text-[#9CA3AF] shrink-0" />
             <div className="min-w-0 flex-1">
               <div className="text-[10px] uppercase tracking-wider text-[#9CA3AF]">
-                Java / TLauncher / Rust ({hasPublicEndpoint ? 'Public' : lanIp ? 'LAN' : 'Local'})
+                Java / TLauncher / Rust ({hasPublicJava ? 'Public Global' : lanIp ? 'LAN' : 'Local'})
               </div>
               <div className="text-xs font-mono text-[#F3F4F6] truncate select-all">
                 {javaEndpoint}
@@ -301,17 +385,17 @@ export function OverviewConsoleTab({ server }: OverviewConsoleTabProps) {
 
           {/* Bedrock Client Card */}
           {server.instance.crossplay.enabled && (
-            <div className="panel-elevated px-3 py-2 flex items-center gap-3 min-w-[260px]">
+            <div className="panel-elevated px-3 py-2 flex items-center gap-3 min-w-[265px]">
               <Smartphone className="h-4 w-4 text-emerald-400 shrink-0" />
               <div className="min-w-0 flex-1">
                 <div className="text-[10px] uppercase tracking-wider text-[#9CA3AF]">
-                  Bedrock HP / PC ({hasPublicEndpoint ? 'Public' : lanIp ? 'LAN' : 'Local'})
+                  Bedrock HP / PC ({isNetherNetP2p ? 'Direct P2P Global' : hasPublicBedrock ? 'Public' : lanIp ? 'LAN' : 'Local'})
                 </div>
                 <div className="flex items-center gap-2 text-xs font-mono text-[#F3F4F6]">
                   <span className="truncate select-all">{bedrockHost}</span>
                   <span className="text-white/20">|</span>
                   <span className="tabular-nums text-emerald-400 select-all">
-                    UDP {bedrockPort}
+                    {isNetherNetP2p ? `Port ${bedrockPort}` : `UDP ${bedrockPort}`}
                   </span>
                 </div>
               </div>
@@ -319,7 +403,7 @@ export function OverviewConsoleTab({ server }: OverviewConsoleTabProps) {
                 type="button"
                 onClick={() => void copyText('bedrock', `${bedrockHost} (Port: ${bedrockPort})`)}
                 className="p-1.5 rounded-md hover:bg-white/[0.08] text-zinc-400 hover:text-white cursor-pointer"
-                title="Copy Bedrock address & UDP port"
+                title="Copy Bedrock address & port"
               >
                 {copiedKey === 'bedrock' ? (
                   <Check className="h-3.5 w-3.5 text-emerald-400" />

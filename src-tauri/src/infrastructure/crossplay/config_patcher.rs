@@ -113,6 +113,8 @@ pub fn sync_server_properties(server: &ServerInstance) -> DomainResult<()> {
     updates.insert("prevent-proxy-connections".into(), "false".into());
     updates.insert("enable-status".into(), "true".into());
     updates.insert("sync-chunk-writes".into(), "false".into());
+    updates.insert("use-native-transport".into(), "true".into());
+    updates.insert("entity-broadcast-range-percentage".into(), "85".into());
 
     let patched = patch_properties_content(&existing, &updates);
     std::fs::write(&props_path, patched)?;
@@ -227,6 +229,24 @@ pub fn patch_geyser_yaml(
             Value::String("both".into()),
         );
         bedrock.insert(Value::String("clone-remote-port".into()), Value::Bool(false));
+
+        // Hybrid signaling runs BOTH built-in LAN/Direct signaling (:19132) AND anonymous
+        // Warden NXS external HTTPS signaling (*.wdn.gg:443) so Bedrock players worldwide
+        // connect directly peer-to-peer over WebRTC UDP via STUN with ZERO website login!
+        let signaling = get_or_insert_mapping(bedrock, "signaling");
+        signaling.insert(Value::String("mode".into()), Value::String("hybrid".into()));
+        signaling.insert(Value::String("stun-discovery".into()), Value::Bool(true));
+
+        let nxs = get_or_insert_mapping(signaling, "nxs");
+        if !nxs.contains_key(Value::String("token".into())) {
+            nxs.insert(Value::String("token".into()), Value::String(String::new()));
+        }
+        if !nxs.contains_key(Value::String("endpoint".into())) {
+            nxs.insert(
+                Value::String("endpoint".into()),
+                Value::String("https://agent.warden.cloud".into()),
+            );
+        }
     }
 
     // java section (renamed from `remote` in Geyser config-version 5+)
@@ -291,6 +311,36 @@ pub fn patch_geyser_yaml(
         );
         gameplay.insert(
             Value::String("above-bedrock-nether-building".into()),
+            Value::Bool(true),
+        );
+    }
+
+    // advanced low-latency & anti-disconnect tuning for Bedrock WAN / PPPoE / WebRTC
+    {
+        let advanced = get_or_insert_mapping(root_map, "advanced");
+        let adv_bedrock = get_or_insert_mapping(advanced, "bedrock");
+        // Lower compression level (2 vs default 6) slashes Bedrock encode/decode CPU latency
+        adv_bedrock.insert(
+            Value::String("compression-level".into()),
+            Value::Number(serde_yaml::Number::from(2)),
+        );
+        // 1350-byte MTU avoids UDP packet fragmentation drops over PPPoE (1492) & CGNAT links
+        adv_bedrock.insert(
+            Value::String("mtu".into()),
+            Value::Number(serde_yaml::Number::from(1350)),
+        );
+        // Allow non-Xbox / cracked Bedrock clients over NetherNet when cracked Bedrock is enabled
+        let validate_login = !(crossplay.allow_cracked_bedrock && !crossplay.online_mode);
+        adv_bedrock.insert(
+            Value::String("validate-bedrock-login".into()),
+            Value::Bool(validate_login),
+        );
+
+        let adv_nxs = get_or_insert_mapping(advanced, "nxs");
+        adv_nxs.insert(Value::String("assisted-joins".into()), Value::Bool(true));
+        adv_nxs.insert(Value::String("connection-checks".into()), Value::Bool(true));
+        adv_nxs.insert(
+            Value::String("deregister-on-shutdown".into()),
             Value::Bool(true),
         );
     }
@@ -470,6 +520,24 @@ pub fn patch_paper_global_yaml(
     }
 
     {
+        // Smooth chunk streaming prevents login/teleport upload bursts from saturating home
+        // Wi-Fi / ISP links (bufferbloat -> 2000ms+ ping spikes -> Timed out disconnects).
+        let chunk_load = get_or_insert_mapping(root_map, "chunk-loading-basic");
+        chunk_load.insert(
+            Value::String("player-max-chunk-send-rate".into()),
+            Value::Number(serde_yaml::Number::from(60.0)),
+        );
+        chunk_load.insert(
+            Value::String("player-max-chunk-load-rate".into()),
+            Value::Number(serde_yaml::Number::from(100.0)),
+        );
+        chunk_load.insert(
+            Value::String("player-max-concurrent-chunk-generates".into()),
+            Value::Number(serde_yaml::Number::from(2)),
+        );
+    }
+
+    {
         let pkt_lim = get_or_insert_mapping(root_map, "packet-limiter");
         let all_pkts = get_or_insert_mapping(pkt_lim, "all-packets");
         all_pkts.insert(Value::String("action".into()), Value::String("KICK".into()));
@@ -479,7 +547,7 @@ pub fn patch_paper_global_yaml(
         );
         all_pkts.insert(
             Value::String("max-packet-rate".into()),
-            Value::Number(serde_yaml::Number::from(1000.0)),
+            Value::Number(serde_yaml::Number::from(1500.0)),
         );
     }
 

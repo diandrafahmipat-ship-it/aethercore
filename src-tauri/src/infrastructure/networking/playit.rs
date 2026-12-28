@@ -327,6 +327,13 @@ where
         public_ip: None,
         upnp_mapped: false,
         message: "Menghubungkan ke daemon Playit.gg...".to_string(),
+        relay_region: Some("Playit.gg Global".to_string()),
+        nat_type: None,
+        direct_java_endpoint: None,
+        direct_ipv6_endpoint: None,
+        bedrock_transport: Some("Playit.gg UDP Tunnel".to_string()),
+        direct_bedrock_host: None,
+        direct_bedrock_port: None,
     };
 
     let status = Arc::new(RwLock::new(initial_status.clone()));

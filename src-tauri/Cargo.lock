@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "aethercore"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -56,10 +56,12 @@ dependencies = [
  "hex",
  "igd-next",
  "keyring",
+ "quinn",
  "rand 0.8.8",
  "regex",
  "reqwest 0.12.28",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -78,6 +80,7 @@ dependencies = [
  "url",
  "uuid",
  "walkdir",
+ "webpki-roots",
  "zip",
  "zstd",
 ]

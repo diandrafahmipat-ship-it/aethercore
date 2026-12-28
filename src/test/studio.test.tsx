@@ -85,7 +85,7 @@ describe('Minimalist UI components', () => {
     expect(
       screen.getByText('Izinkan Akun Non-Premium, TLauncher, Bajakan & Non-Xbox Bedrock'),
     ).toBeInTheDocument();
-    expect(screen.getByText('Playit.gg Tunnel')).toBeInTheDocument();
+    expect(screen.getByText('AetherNet Mandiri (Default)')).toBeInTheDocument();
 
     // Advance to Step 3: RAM & Performance
     fireEvent.click(screen.getByText('Continue'));
@@ -192,7 +192,7 @@ describe('Minimalist UI components', () => {
           customJvmArgs: [],
         },
         network: {
-          mode: 'playit-tunnel' as const,
+          mode: 'aether-direct' as const,
           javaPort: 25565,
           bedrockPort: 19132,
           playitJavaAddress: null,
@@ -248,7 +248,7 @@ describe('Minimalist UI components', () => {
     ];
 
     const full = formatDiagnosticLogReport(mockServer, logs, false);
-    expect(full).toContain('AetherCore v1.0.7 Diagnostic Log Report');
+    expect(full).toContain('AetherCore v1.0.8 Diagnostic Log Report');
     expect(full).toContain('paper 26.3');
     expect(full).toContain('[INFO] Done!');
     expect(full).toContain('[ERROR] Test error line');

@@ -60,7 +60,7 @@ export function NewServerWizard() {
   const [mcVersion, setMcVersion] = useState('1.21.4');
   const [javaPort, setJavaPort] = useState(25565);
   const [maxPlayers, setMaxPlayers] = useState(20);
-  const [networkMode, setNetworkMode] = useState<NetworkMode>('playit-tunnel');
+  const [networkMode, setNetworkMode] = useState<NetworkMode>('aether-direct');
 
   const [crossplay, setCrossplay] = useState<CrossPlayConfig>({
     enabled: true,
@@ -78,15 +78,15 @@ export function NewServerWizard() {
     onlineMode: false,
     allowCrackedBedrock: true,
     enforceSecureProfile: false,
-    networkCompressionThreshold: 256,
+    networkCompressionThreshold: 128,
   });
 
   const [safeMaxRam, setSafeMaxRam] = useState(8192);
   const [maxRamMb, setMaxRamMb] = useState(4096);
   const [minRamMb, setMinRamMb] = useState(2048);
   const [jvmPreset, setJvmPreset] = useState<JvmPreset>('low-latency-zgc');
-  const [viewDistance, setViewDistance] = useState(14);
-  const [simDistance, setSimDistance] = useState(7);
+  const [viewDistance, setViewDistance] = useState(10);
+  const [simDistance, setSimDistance] = useState(6);
   const [acceptEula, setAcceptEula] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [portStatusNote, setPortStatusNote] = useState<{
@@ -497,24 +497,29 @@ export function NewServerWizard() {
 
                       <div className="space-y-2">
                         <span className="text-xs font-medium text-[#D1D5DB]">
-                          Public Connectivity Mode (Zero Client VPN)
+                          Public Connectivity Mode (Zero Website · Zero Client VPN)
                         </span>
-                        <div className="grid grid-cols-3 gap-2">
+                        <div className="grid grid-cols-2 gap-2">
                           {[
                             {
-                              id: 'playit-tunnel' as NetworkMode,
-                              title: 'Playit.gg Tunnel',
-                              sub: 'Default • TCP + UDP behind CGNAT',
+                              id: 'aether-direct' as NetworkMode,
+                              title: 'AetherNet Mandiri (Default)',
+                              sub: 'Tanpa website • QUIC Edge terdekat + Direct WebRTC P2P',
                             },
                             {
                               id: 'direct-upnp' as NetworkMode,
-                              title: 'Direct / Auto-UPnP',
-                              sub: 'Maps router ports via UPnP IGD',
+                              title: 'Direct IPv4/IPv6 (0 Relay)',
+                              sub: 'UPnP IGD / NAT-PMP langsung ke router Anda',
                             },
                             {
                               id: 'custom-relay' as NetworkMode,
-                              title: 'Custom Relay',
-                              sub: 'FRP / VPS external domain',
+                              title: 'Custom Relay / VPS',
+                              sub: 'FRP / VPS domain sendiri',
+                            },
+                            {
+                              id: 'playit-tunnel' as NetworkMode,
+                              title: 'Playit.gg (Opsional)',
+                              sub: 'Perlu klaim di website Playit.gg',
                             },
                           ].map((m) => (
                             <button
@@ -523,7 +528,7 @@ export function NewServerWizard() {
                               onClick={() => setNetworkMode(m.id)}
                               className={`text-left p-2.5 rounded-lg border transition-colors cursor-pointer ${
                                 networkMode === m.id
-                                  ? 'bg-[#1B1E25] border-white/25'
+                                  ? 'bg-[#1B1E25] border-emerald-500/40'
                                   : 'bg-[#0E1014] border-white/[0.06]'
                               }`}
                             >

@@ -73,7 +73,7 @@ export function NetworkPlayersTab({ server }: NetworkPlayersTabProps) {
           customRelayHost: relayHost.trim() || null,
           customRelayJavaPort: Number(relayJavaPort) || null,
           customRelayBedrockPort: Number(relayBedrockPort) || null,
-          upnpEnabled: mode === 'direct-upnp',
+          upnpEnabled: mode === 'aether-direct' || mode === 'direct-upnp',
         },
       };
       await api.updateServerConfig(updated);
@@ -89,9 +89,9 @@ export function NetworkPlayersTab({ server }: NetworkPlayersTabProps) {
     try {
       const status = await api.startTunnel(sid);
       setTunnelStatus(status);
-      pushToast('success', 'Tunnel started', status.message);
+      pushToast('success', 'AetherNet aktif', status.message);
     } catch (err) {
-      pushToast('error', 'Tunnel launch failed', formatIpcError(err));
+      pushToast('error', 'Gagal mengaktifkan jaringan publik', formatIpcError(err));
     } finally {
       setBusyTunnel(false);
     }
@@ -101,9 +101,9 @@ export function NetworkPlayersTab({ server }: NetworkPlayersTabProps) {
     setBusyTunnel(true);
     try {
       await api.stopTunnel(sid);
-      pushToast('info', 'Tunnel stopped', 'Public tunnel disconnected.');
+      pushToast('info', 'Koneksi publik dihentikan', 'Tunnel / port mapping telah dimatikan.');
     } catch (err) {
-      pushToast('error', 'Tunnel stop failed', formatIpcError(err));
+      pushToast('error', 'Gagal menghentikan koneksi', formatIpcError(err));
     } finally {
       setBusyTunnel(false);
     }
@@ -139,10 +139,10 @@ export function NetworkPlayersTab({ server }: NetworkPlayersTabProps) {
           <div>
             <h2 className="text-sm font-semibold text-[#F3F4F6] flex items-center gap-2">
               <Network className="h-4 w-4 text-emerald-400" />
-              Public Connectivity &amp; Tunnel Manager
+              AetherNet Public Connectivity (Zero-Website)
             </h2>
             <p className="text-xs text-[#9CA3AF] mt-0.5">
-              Zero client VPN required — players connect from any region directly via Minecraft.
+              Publikasikan server secara mandiri untuk teman lintas Wi-Fi hingga luar negeri — tanpa website, tanpa login, tanpa VPN di perangkat pemain.
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -163,7 +163,7 @@ export function NetworkPlayersTab({ server }: NetworkPlayersTabProps) {
                 icon={<Square className="h-3 w-3 fill-current" />}
                 onClick={() => void handleStopTunnel()}
               >
-                Stop Tunnel
+                Stop Public Net
               </Button>
             ) : (
               <Button
@@ -173,29 +173,38 @@ export function NetworkPlayersTab({ server }: NetworkPlayersTabProps) {
                 icon={<Play className="h-3 w-3 fill-current" />}
                 onClick={() => void handleStartTunnel()}
               >
-                Start Tunnel
+                Start Public Net
               </Button>
             )}
           </div>
         </div>
 
-        {/* 3 Modes */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+        {/* 4 Modes */}
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2.5">
           {[
             {
-              id: 'playit-tunnel' as NetworkMode,
-              title: 'Playit.gg Public Tunnel',
-              desc: 'Default. Manages playit binary automatically for TCP (Java/Rust) + UDP (Bedrock) behind ISP CGNAT.',
+              id: 'aether-direct' as NetworkMode,
+              title: 'AetherNet Mandiri (Default)',
+              badge: 'Tanpa Website',
+              desc: '100% otomatis: UPnP/NAT-PMP Direct + node QUIC tercepat (Singapore ~20ms) untuk Java/Rust & Direct WebRTC P2P untuk Bedrock.',
             },
             {
               id: 'direct-upnp' as NetworkMode,
-              title: 'Direct / Auto-UPnP IGD',
-              desc: 'Automatically maps TCP & UDP ports on UPnP-capable routers when you have a public IP.',
+              title: 'Direct IPv4/IPv6 (0 Relay)',
+              badge: 'Latensi 0ms',
+              desc: 'Membuka port router otomatis via UPnP IGD / NAT-PMP & mendeteksi IPv6 publik langsung tanpa server perantara.',
             },
             {
               id: 'custom-relay' as NetworkMode,
               title: 'Custom Relay / FRP / VPS',
-              desc: 'Bring your own domain or VPS reverse proxy with separate Java TCP and Bedrock UDP ports.',
+              badge: 'Lanjutan',
+              desc: 'Gunakan domain atau VPS reverse proxy milik Anda sendiri dengan port Java TCP & Bedrock UDP terpisah.',
+            },
+            {
+              id: 'playit-tunnel' as NetworkMode,
+              title: 'Playit.gg (Opsional)',
+              badge: 'Perlu Website',
+              desc: 'Mode tunnel Playit.gg klasik bila Anda ingin memakai alamat statis dari akun Playit.gg Anda.',
             },
           ].map((m) => (
             <button
@@ -204,17 +213,64 @@ export function NetworkPlayersTab({ server }: NetworkPlayersTabProps) {
               onClick={() => setMode(m.id)}
               className={`text-left p-3 rounded-lg border transition-colors cursor-pointer ${
                 mode === m.id
-                  ? 'bg-[#1B1E25] border-white/25'
+                  ? 'bg-[#1B1E25] border-emerald-500/40'
                   : 'bg-[#0E1014] border-white/[0.06] hover:border-white/[0.14]'
               }`}
             >
-              <div className="text-xs font-semibold text-[#F3F4F6]">{m.title}</div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#F3F4F6]">{m.title}</span>
+                <span className="px-1.5 py-0.5 rounded text-[9.5px] font-mono bg-white/[0.05] text-[#9CA3AF]">
+                  {m.badge}
+                </span>
+              </div>
               <p className="text-[11px] text-[#9CA3AF] mt-1 leading-relaxed">{m.desc}</p>
             </button>
           ))}
         </div>
 
-        {/* Mode-specific configuration */}
+        {/* Mode-specific status & configuration */}
+        {(mode === 'aether-direct' || mode === 'direct-upnp') && (
+          <div className="panel-elevated p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium text-[#E5E7EB]">
+                Status Jaringan:{' '}
+                <span className="text-emerald-400">{tunnel?.message ?? 'Siap aktif otomatis saat Start Server'}</span>
+              </span>
+              {tunnel?.latencyMs !== null && tunnel?.latencyMs !== undefined && (
+                <span className="text-xs font-mono tabular-nums text-emerald-400">
+                  Edge RTT: {tunnel.latencyMs} ms
+                </span>
+              )}
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-2.5 text-xs font-mono">
+              <div className="bg-[#0E1014] border border-white/[0.06] rounded-md p-2.5">
+                <div className="text-[10px] uppercase text-[#6B7280]">Topologi NAT (STUN)</div>
+                <div className="text-[#E5E7EB] mt-0.5 truncate">
+                  {tunnel?.natType ?? 'Terdeteksi saat Start'}
+                </div>
+              </div>
+              <div className="bg-[#0E1014] border border-white/[0.06] rounded-md p-2.5">
+                <div className="text-[10px] uppercase text-[#6B7280]">Public IPv4 / UPnP</div>
+                <div className="text-[#E5E7EB] mt-0.5 truncate">
+                  {tunnel?.publicIp ?? '—'} {tunnel?.upnpMapped ? '(Mapped ✓)' : ''}
+                </div>
+              </div>
+              <div className="bg-[#0E1014] border border-white/[0.06] rounded-md p-2.5">
+                <div className="text-[10px] uppercase text-[#6B7280]">Java QUIC / Direct Edge</div>
+                <div className="text-emerald-400 mt-0.5 truncate">
+                  {tunnel?.relayRegion ?? 'Auto-Benchmark Terdekat'}
+                </div>
+              </div>
+              <div className="bg-[#0E1014] border border-white/[0.06] rounded-md p-2.5">
+                <div className="text-[10px] uppercase text-[#6B7280]">Bedrock Transport</div>
+                <div className="text-emerald-400 mt-0.5 truncate">
+                  {tunnel?.bedrockTransport ?? 'Direct WebRTC P2P + RakNet'}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
         {mode === 'playit-tunnel' && (
           <div className="panel-elevated p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">

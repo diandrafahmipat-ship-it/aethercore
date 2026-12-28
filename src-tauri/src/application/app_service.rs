@@ -53,6 +53,10 @@ use crate::infrastructure::crossplay::installer::{
     ensure_click_guard_plugin, has_luckperms_installed, heal_unstable_via_snapshots,
     install_crossplay_suite, install_curated_addon,
 };
+use crate::infrastructure::networking::autonomous::{
+    start_autonomous_network, AutonomousNetworkHandle,
+};
+use crate::infrastructure::networking::nat::{discover_and_map_direct, unmap_nat_pmp_ports};
 use crate::infrastructure::networking::playit::{
     ensure_playit_binary, start_playit_agent, PlayitHandle,
 };
@@ -60,7 +64,7 @@ use crate::infrastructure::networking::port_check::{
     check_ports_and_latency, find_free_tcp_port, find_free_udp_port, is_tcp_port_free,
     is_udp_port_free, suggest_conflict_free_ports, PortCheckReport, SuggestedPorts,
 };
-use crate::infrastructure::networking::upnp::{map_upnp_ports, unmap_upnp_ports};
+use crate::infrastructure::networking::upnp::unmap_upnp_ports;
 use crate::infrastructure::process::anti_sleep::AntiSleepController;
 use crate::infrastructure::process::jvm_flags::build_jvm_flags;
 use crate::infrastructure::process::jvm_provisioner::{
@@ -114,6 +118,7 @@ pub struct AppService {
     pub events: Arc<dyn EventSink>,
 
     running: RwLock<HashMap<String, Arc<RunningServerHandle>>>,
+    autonomous_tunnels: RwLock<HashMap<String, Arc<AutonomousNetworkHandle>>>,
     tunnels: RwLock<HashMap<String, Arc<PlayitHandle>>>,
     tunnel_snapshots: Arc<RwLock<HashMap<String, TunnelStatus>>>,
     watchdog_restarts: Mutex<HashMap<String, u32>>,
@@ -222,6 +227,48 @@ impl RunnerObserver for ServiceRunnerObserver {
         }
     }
 
+    fn on_nethernet_endpoint(&self, server_id: &str, host: String, port: u16) {
+        let Some(svc) = self.service.upgrade() else {
+            return;
+        };
+        let sid = server_id.to_string();
+        tokio::spawn(async move {
+            if let Some(auto_handle) = svc.autonomous_tunnels.read().await.get(&sid).cloned() {
+                auto_handle
+                    .set_nethernet_bedrock_endpoint(host.clone(), port)
+                    .await;
+            } else {
+                let updated = {
+                    let mut snaps = svc.tunnel_snapshots.write().await;
+                    if let Some(snap) = snaps.get_mut(&sid) {
+                        snap.bedrock_host = Some(host.clone());
+                        snap.bedrock_port = Some(port);
+                        snap.bedrock_transport =
+                            Some("NetherNet Direct WebRTC P2P (HTTPS :443)".to_string());
+                        snap.active = true;
+                        Some(snap.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(snap) = updated {
+                    svc.events.emit_tunnel_status(snap);
+                }
+            }
+            let note = svc
+                .logs
+                .push(
+                    &sid,
+                    LogLevel::System,
+                    format!(
+                        "[AetherNet Bedrock P2P] Alamat publik Bedrock aktif: {host} (Port {port}) — Direct WebRTC P2P tanpa website/relay!"
+                    ),
+                )
+                .await;
+            svc.events.emit_console_log(note);
+        });
+    }
+
     fn on_process_exit(
         &self,
         server_id: &str,
@@ -254,6 +301,39 @@ impl AppService {
         let anti_sleep = Arc::new(AntiSleepController::new());
         let logs = Arc::new(ConsoleLogStore::new());
 
+        // One-time v1.0.8 migration: move existing legacy Playit.gg servers to zero-website
+        // AetherNet Mandiri (`aether-direct`) and apply anti-bufferbloat WAN defaults.
+        if repo
+            .get_setting_json("migration.v8_aether_direct_default")?
+            .is_none()
+        {
+            if let Ok(servers) = repo.list_servers() {
+                for mut srv in servers {
+                    let mut changed = false;
+                    if srv.network.mode == NetworkMode::PlayitTunnel {
+                        srv.network.mode = NetworkMode::AetherDirect;
+                        srv.network.upnp_enabled = true;
+                        changed = true;
+                    }
+                    if srv.performance.view_distance > 12 {
+                        srv.performance.view_distance = 10;
+                        srv.performance.simulation_distance =
+                            srv.performance.simulation_distance.min(6);
+                        changed = true;
+                    }
+                    if srv.crossplay.network_compression_threshold == 256 {
+                        srv.crossplay.network_compression_threshold = 128;
+                        changed = true;
+                    }
+                    if changed {
+                        srv.updated_at = Utc::now();
+                        let _ = repo.upsert_server(&srv);
+                    }
+                }
+            }
+            let _ = repo.set_setting_json("migration.v8_aether_direct_default", "true");
+        }
+
         let svc = Arc::new(Self {
             app_data_dir,
             repo,
@@ -264,6 +344,7 @@ impl AppService {
             logs,
             events,
             running: RwLock::new(HashMap::new()),
+            autonomous_tunnels: RwLock::new(HashMap::new()),
             tunnels: RwLock::new(HashMap::new()),
             tunnel_snapshots: Arc::new(RwLock::new(HashMap::new())),
             watchdog_restarts: Mutex::new(HashMap::new()),
@@ -1050,7 +1131,10 @@ impl AppService {
             mode: req.network_mode,
             java_port: safe_ports.java_port,
             bedrock_port: safe_ports.bedrock_port,
-            upnp_enabled: req.network_mode == NetworkMode::DirectUpnp,
+            upnp_enabled: matches!(
+                req.network_mode,
+                NetworkMode::AetherDirect | NetworkMode::DirectUpnp
+            ),
             ..Default::default()
         };
 
@@ -1198,22 +1282,47 @@ impl AppService {
         updated.network.bedrock_port = updated.crossplay.bedrock_port;
         updated.updated_at = Utc::now();
 
+        let previous_mode = self
+            .repo
+            .get_server(&updated.id)?
+            .map(|s| s.network.mode);
+
         let cores = self.get_host_telemetry().cpu_cores;
         sync_all_server_configs(&updated, cores)?;
         self.repo.upsert_server(&updated)?;
 
+        let is_running = self.running.read().await.contains_key(&updated.id);
+        let mode_changed = previous_mode.is_some_and(|m| m != updated.network.mode);
+
+        if mode_changed {
+            let _ = self.stop_tunnel(&updated.id).await;
+            if is_running {
+                let _ = self.start_tunnel_for_server(&updated).await;
+            }
+        } else if !is_running {
+            let idle = build_idle_tunnel_status(&updated);
+            self.tunnel_snapshots
+                .write()
+                .await
+                .insert(updated.id.clone(), idle.clone());
+            self.events.emit_tunnel_status(idle);
+        }
+
         // Hot-reload notice if server is running
-        if let Some(handle) = self.running.read().await.get(&updated.id).cloned() {
+        if is_running {
             let note = self
                 .logs
                 .push(
                     &updated.id,
                     LogLevel::System,
-                    "[AetherCore] Configuration synced to disk. Some settings (ports, RAM, world) apply on next restart.".into(),
+                    if mode_changed {
+                        "[AetherCore] Mode jaringan diperbarui secara langsung & konfigurasi tersinkronisasi.".into()
+                    } else {
+                        "[AetherCore] Configuration synced to disk. Some settings (ports, RAM, world) apply on next restart.".into()
+                    },
                 )
                 .await;
             self.events.emit_console_log(note);
-            let _ = handle;
         }
 
         Ok(updated)
@@ -1838,7 +1947,83 @@ impl AppService {
 
     async fn start_tunnel_for_server(&self, server: &ServerInstance) -> DomainResult<TunnelStatus> {
         match server.network.mode {
+            NetworkMode::AetherDirect => {
+                if let Some(old_playit) = self.tunnels.write().await.remove(&server.id) {
+                    old_playit.stop().await;
+                }
+                if let Some(existing) = self.autonomous_tunnels.read().await.get(&server.id) {
+                    return Ok(existing.status.read().await.clone());
+                }
+
+                let bedrock = server
+                    .crossplay
+                    .enabled
+                    .then_some(server.crossplay.bedrock_port);
+                let events_c = Arc::clone(&self.events);
+                let snapshots_c = Arc::clone(&self.tunnel_snapshots);
+                let logs_c = Arc::clone(&self.logs);
+                let sid_c = server.id.clone();
+                let sid_cb = server.id.clone();
+                let announced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let announced_c = Arc::clone(&announced);
+
+                let handle = start_autonomous_network(
+                    server.id.clone(),
+                    self.http.clone(),
+                    server.network.java_port,
+                    bedrock,
+                    move |status| {
+                        events_c.emit_tunnel_status(status.clone());
+                        let snaps = Arc::clone(&snapshots_c);
+                        let logs = Arc::clone(&logs_c);
+                        let events = Arc::clone(&events_c);
+                        let sid = sid_cb.clone();
+                        let announced_flag = Arc::clone(&announced_c);
+                        tokio::spawn(async move {
+                            snaps.write().await.insert(sid.clone(), status.clone());
+                            if status.active
+                                && status.java_endpoint.is_some()
+                                && !announced_flag.swap(true, std::sync::atomic::Ordering::SeqCst)
+                            {
+                                let ep = status.java_endpoint.as_deref().unwrap_or("-");
+                                let region = status
+                                    .relay_region
+                                    .as_deref()
+                                    .unwrap_or("Direct / Auto");
+                                let ping = status
+                                    .latency_ms
+                                    .map(|m| format!(" ({m} ms)"))
+                                    .unwrap_or_default();
+                                let line = logs
+                                    .push(
+                                        &sid,
+                                        LogLevel::System,
+                                        format!(
+                                            "[AetherNet Mandiri] Publik aktif tanpa website! Java/TLauncher/Rust: {ep} via {region}{ping}"
+                                        ),
+                                    )
+                                    .await;
+                                events.emit_console_log(line);
+                            }
+                        });
+                    },
+                );
+
+                let snap = handle.status.read().await.clone();
+                self.autonomous_tunnels
+                    .write()
+                    .await
+                    .insert(sid_c.clone(), handle);
+                self.tunnel_snapshots
+                    .write()
+                    .await
+                    .insert(sid_c, snap.clone());
+                Ok(snap)
+            }
             NetworkMode::PlayitTunnel => {
+                if let Some(old_auto) = self.autonomous_tunnels.write().await.remove(&server.id) {
+                    old_auto.stop().await;
+                }
                 if let Some(existing) = self.tunnels.read().await.get(&server.id) {
                     return Ok(existing.status.read().await.clone());
                 }
@@ -1964,27 +2149,58 @@ impl AppService {
                 Ok(snap)
             }
             NetworkMode::DirectUpnp => {
+                if let Some(old_auto) = self.autonomous_tunnels.write().await.remove(&server.id) {
+                    old_auto.stop().await;
+                }
+                if let Some(old_playit) = self.tunnels.write().await.remove(&server.id) {
+                    old_playit.stop().await;
+                }
                 let bedrock = server
                     .crossplay
                     .enabled
-                    .then_some(server.network.bedrock_port);
-                let lease = map_upnp_ports(server.network.java_port, bedrock).await?;
+                    .then_some(server.crossplay.bedrock_port);
+                let report = discover_and_map_direct(server.network.java_port, bedrock).await;
+                let pub_ip = report
+                    .stun_public_ip
+                    .or(report.router_wan_ip)
+                    .map(|ip| ip.to_string());
+                let ipv6_ep = report
+                    .global_ipv6
+                    .map(|ip| format!("[{ip}]:{}", server.network.java_port));
+                let java_ep = pub_ip
+                    .as_ref()
+                    .map(|ip| format!("{ip}:{}", server.network.java_port))
+                    .or_else(|| ipv6_ep.clone());
+                let active = (report.java_tcp_mapped && !report.is_cgnat) || ipv6_ep.is_some();
+                let msg = if report.is_cgnat {
+                    "ISP Anda menggunakan CGNAT (IP publik berbagi). Gunakan mode AetherNet Mandiri agar tetap bisa diakses dari luar Wi-Fi tanpa website!".into()
+                } else if report.java_tcp_mapped {
+                    let mapper = report.mapper_used.as_deref().unwrap_or("UPnP/NAT-PMP");
+                    format!("Direct Public IPv4 aktif via {mapper} (0 Relay · Latensi minimum)")
+                } else if ipv6_ep.is_some() {
+                    "Direct Global IPv6 terdeteksi (0 Relay). Untuk dukungan IPv4 penuh, aktifkan UPnP di router atau pilih AetherNet Mandiri.".into()
+                } else {
+                    "Router tidak merespons UPnP/NAT-PMP. Aktifkan UPnP di router atau pindah ke mode AetherNet Mandiri.".into()
+                };
                 let snap = TunnelStatus {
                     server_id: server.id.clone(),
                     mode: NetworkMode::DirectUpnp,
-                    active: lease.java_tcp_mapped,
+                    active,
                     claim_url: None,
-                    java_endpoint: Some(format!("{}:{}", lease.external_ip, server.network.java_port)),
-                    bedrock_host: Some(lease.external_ip.clone()),
-                    bedrock_port: Some(server.network.bedrock_port),
-                    latency_ms: None,
-                    public_ip: Some(lease.external_ip),
-                    upnp_mapped: lease.java_tcp_mapped,
-                    message: if lease.java_tcp_mapped && lease.bedrock_udp_mapped {
-                        "UPnP TCP + UDP ports mapped cleanly".into()
-                    } else {
-                        "Partial UPnP mapping — verify router IGD settings".into()
-                    },
+                    java_endpoint: java_ep.clone(),
+                    bedrock_host: pub_ip.clone(),
+                    bedrock_port: bedrock,
+                    latency_ms: Some(0),
+                    public_ip: pub_ip.clone(),
+                    upnp_mapped: report.java_tcp_mapped || report.bedrock_udp_mapped,
+                    message: msg,
+                    relay_region: Some("Direct 0-Relay".into()),
+                    nat_type: Some(report.nat_topology.display_label().to_string()),
+                    direct_java_endpoint: java_ep,
+                    direct_ipv6_endpoint: ipv6_ep,
+                    bedrock_transport: bedrock.map(|_| "Direct UDP + NetherNet P2P".into()),
+                    direct_bedrock_host: pub_ip,
+                    direct_bedrock_port: bedrock,
                 };
                 self.tunnel_snapshots
                     .write()
@@ -1994,6 +2210,12 @@ impl AppService {
                 Ok(snap)
             }
             NetworkMode::CustomRelay => {
+                if let Some(old_auto) = self.autonomous_tunnels.write().await.remove(&server.id) {
+                    old_auto.stop().await;
+                }
+                if let Some(old_playit) = self.tunnels.write().await.remove(&server.id) {
+                    old_playit.stop().await;
+                }
                 let host = server
                     .network
                     .custom_relay_host
@@ -2013,12 +2235,19 @@ impl AppService {
                     active: true,
                     claim_url: None,
                     java_endpoint: Some(format!("{host}:{jport}")),
-                    bedrock_host: Some(host),
+                    bedrock_host: Some(host.clone()),
                     bedrock_port: Some(bport),
                     latency_ms: None,
                     public_ip: None,
                     upnp_mapped: false,
                     message: "Custom Relay / FRP endpoint active".into(),
+                    relay_region: Some("Custom VPS / FRP".into()),
+                    nat_type: None,
+                    direct_java_endpoint: None,
+                    direct_ipv6_endpoint: None,
+                    bedrock_transport: Some("Custom Relay UDP".into()),
+                    direct_bedrock_host: None,
+                    direct_bedrock_port: None,
                 };
                 self.tunnel_snapshots
                     .write()
@@ -2031,6 +2260,9 @@ impl AppService {
     }
 
     pub async fn stop_tunnel(&self, server_id: &str) -> DomainResult<()> {
+        if let Some(auto_handle) = self.autonomous_tunnels.write().await.remove(server_id) {
+            auto_handle.stop().await;
+        }
         if let Some(handle) = self.tunnels.write().await.remove(server_id) {
             handle.stop().await;
         }
@@ -2039,8 +2271,9 @@ impl AppService {
                 let bedrock = server
                     .crossplay
                     .enabled
-                    .then_some(server.network.bedrock_port);
+                    .then_some(server.crossplay.bedrock_port);
                 unmap_upnp_ports(server.network.java_port, bedrock).await;
+                unmap_nat_pmp_ports(server.network.java_port, bedrock).await;
             }
             let idle = build_idle_tunnel_status(&server);
             self.tunnel_snapshots
@@ -3321,6 +3554,26 @@ impl AppService {
 
 fn build_idle_tunnel_status(server: &ServerInstance) -> TunnelStatus {
     match server.network.mode {
+        NetworkMode::AetherDirect => TunnelStatus {
+            server_id: server.id.clone(),
+            mode: NetworkMode::AetherDirect,
+            active: false,
+            claim_url: None,
+            java_endpoint: None,
+            bedrock_host: None,
+            bedrock_port: Some(server.crossplay.bedrock_port),
+            latency_ms: None,
+            public_ip: None,
+            upnp_mapped: false,
+            message: "AetherNet Mandiri siap (aktif otomatis saat Start — tanpa website/login)".into(),
+            relay_region: None,
+            nat_type: None,
+            direct_java_endpoint: None,
+            direct_ipv6_endpoint: None,
+            bedrock_transport: Some("Direct WebRTC P2P + RakNet".into()),
+            direct_bedrock_host: None,
+            direct_bedrock_port: None,
+        },
         NetworkMode::PlayitTunnel => TunnelStatus {
             server_id: server.id.clone(),
             mode: NetworkMode::PlayitTunnel,
@@ -3333,6 +3586,13 @@ fn build_idle_tunnel_status(server: &ServerInstance) -> TunnelStatus {
             public_ip: None,
             upnp_mapped: false,
             message: "Playit.gg tunnel idle (starts automatically with server)".into(),
+            relay_region: Some("Playit.gg Global".into()),
+            nat_type: None,
+            direct_java_endpoint: None,
+            direct_ipv6_endpoint: None,
+            bedrock_transport: Some("Playit.gg UDP Tunnel".into()),
+            direct_bedrock_host: None,
+            direct_bedrock_port: None,
         },
         NetworkMode::DirectUpnp => TunnelStatus {
             server_id: server.id.clone(),
@@ -3341,11 +3601,18 @@ fn build_idle_tunnel_status(server: &ServerInstance) -> TunnelStatus {
             claim_url: None,
             java_endpoint: Some(format!("localhost:{}", server.network.java_port)),
             bedrock_host: Some("localhost".into()),
-            bedrock_port: Some(server.network.bedrock_port),
+            bedrock_port: Some(server.crossplay.bedrock_port),
             latency_ms: None,
             public_ip: None,
             upnp_mapped: false,
-            message: "Direct / Auto-UPnP ready".into(),
+            message: "Direct / Auto-UPnP / NAT-PMP ready".into(),
+            relay_region: Some("Direct 0-Relay".into()),
+            nat_type: None,
+            direct_java_endpoint: None,
+            direct_ipv6_endpoint: None,
+            bedrock_transport: Some("Direct UDP + NetherNet P2P".into()),
+            direct_bedrock_host: None,
+            direct_bedrock_port: None,
         },
         NetworkMode::CustomRelay => {
             let host = server
@@ -3370,12 +3637,19 @@ fn build_idle_tunnel_status(server: &ServerInstance) -> TunnelStatus {
                     server
                         .network
                         .custom_relay_bedrock_port
-                        .unwrap_or(server.network.bedrock_port),
+                        .unwrap_or(server.crossplay.bedrock_port),
                 ),
                 latency_ms: None,
                 public_ip: None,
                 upnp_mapped: false,
                 message: "Custom Relay configured".into(),
+                relay_region: Some("Custom VPS / FRP".into()),
+                nat_type: None,
+                direct_java_endpoint: None,
+                direct_ipv6_endpoint: None,
+                bedrock_transport: Some("Custom Relay UDP".into()),
+                direct_bedrock_host: None,
+                direct_bedrock_port: None,
             }
         }
     }
