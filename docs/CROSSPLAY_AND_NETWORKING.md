@@ -12,7 +12,8 @@ When the **Universal Cross-Play Preset** is enabled during server creation (defa
 |---|---|---|
 | **GeyserMC** | Translates Bedrock UDP (RakNet) packets to Java protocol | `plugins/Geyser-Spigot/config.yml` (or `config/Geyser-Fabric/config.yml`) |
 | **Floodgate** | Allows Bedrock players to join without owning a Java account | `plugins/floodgate/config.yml` |
-| **ViaVersion + ViaBackwards + ViaRewind** | Allows older and newer Minecraft clients to connect to your base server version | Automatic |
+| **ViaVersion + ViaBackwards + ViaRewind** | Allows older and newer Minecraft clients to connect to your base server version (auto-healed to STABLE releases) | `plugins/ViaVersion/config.yml`, `plugins/ViaBackwards/config.yml` |
+| **AetherCoreClickGuard** | Bundled Netty guard that rescues malformed `container_click` crafting/inventory packets before `PacketDecoder` can kick players | Auto-deployed (`plugins/AetherCoreClickGuard.jar`) |
 | **SkinsRestorer** | Displays skins properly for Bedrock, offline, and custom/Rust clients | Automatic |
 | **Chunky** | Pre-generates world chunks so far-apart players never trigger CPU spikes | Controlled directly from UI |
 

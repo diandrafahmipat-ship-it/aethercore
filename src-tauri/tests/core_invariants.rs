@@ -738,5 +738,47 @@ fn aternos_file_manager_enforces_sandbox_and_hot_stages_jars_while_running() {
     assert_eq!(repo.list_staged(&server.id).unwrap().len(), 1);
 }
 
+#[test]
+fn click_guard_plugin_auto_deploys_valid_jar_and_respects_disable_flag() {
+    use aethercore_lib::infrastructure::crossplay::installer::{
+        ensure_click_guard_plugin, CLICK_GUARD_JAR_NAME,
+    };
+
+    let dir = tempdir().unwrap();
+    let srv_dir = dir.path().join("paper-srv");
+    std::fs::create_dir_all(&srv_dir).unwrap();
+
+    // Non-plugin engines (Fabric, Vanilla) must skip ClickGuard cleanly
+    assert!(!ensure_click_guard_plugin(&srv_dir, ServerEngine::Fabric).unwrap());
+    assert!(!ensure_click_guard_plugin(&srv_dir, ServerEngine::Vanilla).unwrap());
+    assert!(!srv_dir.join("plugins").join(CLICK_GUARD_JAR_NAME).exists());
+
+    // Paper deploys AetherCoreClickGuard.jar on first boot
+    assert!(ensure_click_guard_plugin(&srv_dir, ServerEngine::Paper).unwrap());
+    let jar_path = srv_dir.join("plugins").join(CLICK_GUARD_JAR_NAME);
+    assert!(jar_path.exists());
+
+    // Verify deployed JAR is a valid ZIP archive containing plugin.yml & plugin bytecode
+    let file = std::fs::File::open(&jar_path).unwrap();
+    let mut zip = zip::ZipArchive::new(file).unwrap();
+    assert!(zip.by_name("plugin.yml").is_ok());
+    assert!(
+        zip.by_name("io/aethercore/clickguard/AetherCoreClickGuardPlugin.class")
+            .is_ok()
+    );
+
+    // Second call is idempotent (no rewrite)
+    assert!(!ensure_click_guard_plugin(&srv_dir, ServerEngine::Paper).unwrap());
+
+    // If user explicitly disables via .jar.disabled, do not recreate active .jar
+    let disabled_path = srv_dir
+        .join("plugins")
+        .join(format!("{CLICK_GUARD_JAR_NAME}.disabled"));
+    std::fs::rename(&jar_path, &disabled_path).unwrap();
+    assert!(!ensure_click_guard_plugin(&srv_dir, ServerEngine::Paper).unwrap());
+    assert!(!jar_path.exists());
+}
+
+
 
 

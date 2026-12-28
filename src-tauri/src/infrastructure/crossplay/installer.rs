@@ -10,6 +10,52 @@ use crate::domain::server::{CrossPlayConfig, ServerEngine};
 use crate::infrastructure::providers::http::HttpClient;
 use crate::infrastructure::providers::modrinth::resolve_modrinth_latest_version;
 
+/// Filename of the bundled AetherCore ClickGuard compatibility plugin.
+pub const CLICK_GUARD_JAR_NAME: &str = "AetherCoreClickGuard.jar";
+
+/// Embedded pure-Java-17 Paper/Purpur/Folia/Spigot plugin that rescues malformed
+/// `serverbound/minecraft:container_click` packets before `PacketDecoder` can kick players
+/// with `DecoderException`, while preserving authoritative server-side crafting & inventory clicks.
+const CLICK_GUARD_JAR_BYTES: &[u8] =
+    include_bytes!("../../../resources/AetherCoreClickGuard.jar");
+
+/// Ensures `AetherCoreClickGuard.jar` is installed and up-to-date in `plugins/` for all
+/// plugin-capable engines (Paper, Purpur, Folia, Spigot, CraftBukkit).
+///
+/// Respects explicit user disable (`AetherCoreClickGuard.jar.disabled`) and skips writes when the
+/// on-disk JAR already matches the embedded version byte-for-byte.
+/// Returns `Ok(true)` if the JAR was freshly installed or updated, `Ok(false)` otherwise.
+pub fn ensure_click_guard_plugin(
+    server_dir: &Path,
+    engine: ServerEngine,
+) -> DomainResult<bool> {
+    if !engine.supports_plugins() {
+        return Ok(false);
+    }
+
+    let plugins_dir = server_dir.join(engine.addon_folder());
+    std::fs::create_dir_all(&plugins_dir)?;
+
+    let disabled_path = plugins_dir.join(format!("{CLICK_GUARD_JAR_NAME}.disabled"));
+    if disabled_path.exists() {
+        return Ok(false);
+    }
+
+    let dest = plugins_dir.join(CLICK_GUARD_JAR_NAME);
+    if dest.exists() {
+        if let Ok(existing) = std::fs::read(&dest) {
+            if existing == CLICK_GUARD_JAR_BYTES {
+                return Ok(false);
+            }
+        }
+    }
+
+    let tmp = plugins_dir.join(format!(".{CLICK_GUARD_JAR_NAME}.tmp"));
+    std::fs::write(&tmp, CLICK_GUARD_JAR_BYTES)?;
+    std::fs::rename(&tmp, &dest)?;
+    Ok(true)
+}
+
 #[derive(Debug, Clone)]
 pub struct CrossPlayInstallOutcome {
     pub installed: Vec<String>,
@@ -357,6 +403,14 @@ where
             Ok(Ok(fname)) => installed.push(fname),
             Ok(Err(w)) => warnings.push(w),
             Err(e) => warnings.push(format!("Worker join error: {e}")),
+        }
+    }
+
+    if engine.supports_plugins() {
+        match ensure_click_guard_plugin(server_dir, engine) {
+            Ok(true) => installed.push(CLICK_GUARD_JAR_NAME.to_string()),
+            Ok(false) => {}
+            Err(e) => warnings.push(format!("AetherCoreClickGuard install warning: {e}")),
         }
     }
 

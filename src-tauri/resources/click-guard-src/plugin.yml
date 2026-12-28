@@ -1,0 +1,8 @@
+name: AetherCoreClickGuard
+version: 1.0.0
+main: io.aethercore.clickguard.AetherCoreClickGuardPlugin
+api-version: '1.19'
+folia-supported: true
+load: POSTWORLD
+author: AetherCore Studio
+description: Prevents DecoderException disconnects on malformed serverbound container_click packets while preserving authoritative crafting and inventory clicks.

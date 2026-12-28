@@ -50,8 +50,8 @@ use crate::infrastructure::backup::gdrive::{
 use crate::infrastructure::backup::secret_store::HybridSecretStore;
 use crate::infrastructure::crossplay::config_patcher::{sync_all_server_configs, write_eula};
 use crate::infrastructure::crossplay::installer::{
-    has_luckperms_installed, heal_unstable_via_snapshots, install_crossplay_suite,
-    install_curated_addon,
+    ensure_click_guard_plugin, has_luckperms_installed, heal_unstable_via_snapshots,
+    install_crossplay_suite, install_curated_addon,
 };
 use crate::infrastructure::networking::playit::{
     ensure_playit_binary, start_playit_agent, PlayitHandle,
@@ -1340,6 +1340,24 @@ impl AppService {
                 Ok(_) => {}
                 Err(e) => {
                     tracing::warn!("Via snapshot auto-heal skipped: {e}");
+                }
+            }
+        }
+
+        // 3c. Auto-Deploy bundled AetherCoreClickGuard.jar on all plugin-capable servers
+        // (Paper/Purpur/Folia/Spigot/CraftBukkit) so malformed `serverbound/minecraft:container_click`
+        // packets from any client (Java/Bedrock/Rust/modded) are rescued cleanly into authoritative
+        // server clicks instead of disconnecting players with DecoderException.
+        if server.engine.supports_plugins() {
+            match ensure_click_guard_plugin(Path::new(&server.server_dir), server.engine) {
+                Ok(true) => {
+                    let msg = "[AetherCore ClickGuard] Memasang proteksi anti-crash crafting (AetherCoreClickGuard v1.0.0) agar pemain tidak terpental saat menaruh stick/blok di crafting table maupun inventory.".to_string();
+                    let line = self.logs.push(server_id, LogLevel::System, msg).await;
+                    self.events.emit_console_log(line);
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!("AetherCoreClickGuard auto-deploy skipped: {e}");
                 }
             }
         }
