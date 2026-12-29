@@ -1,6 +1,6 @@
 import type { ConsoleLogLine, ServerSummary } from '../../services/types';
 
-export const APP_VERSION = '1.0.12';
+export const APP_VERSION = '1.0.13';
 
 /**
  * Formats a structured diagnostic log bundle (header metadata + newline-separated log lines)

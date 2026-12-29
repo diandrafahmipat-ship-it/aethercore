@@ -21,7 +21,7 @@ use crate::infrastructure::providers::http::HttpClient;
 /// - Pre-flight UPnP IGD / RFC 6886 NAT-PMP port mapping + 20-minute 24/7 lease renewal
 /// - Real-time zero-traffic Wi-Fi / LAN / Gateway / IPv6 / Public-IPv4 change watcher (auto-rebind)
 /// - Pure-Rust RFC 5389 STUN external IP & NAT topology analyzer + Global IPv6 discovery
-/// - Embedded pure-Rust BBR QUIClime (`quinn`) lowest-latency regional edge for Java/TLauncher/Rust
+/// - Embedded pure-Rust Cubic anti-bufferbloat QUIClime (`quinn`) lowest-latency regional edge for Java/TLauncher/Rust
 /// - Live Geyser NetherNet WebRTC (`*.wdn.gg:443`) endpoint + Warden NXS verified status receiver
 pub struct AutonomousNetworkHandle {
     pub status: Arc<RwLock<TunnelStatus>>,
@@ -275,14 +275,14 @@ impl AutonomousNetworkHandle {
                     );
                 }
             } else if guard.direct_java_endpoint.is_some() {
-                // Router rotated from Direct Public IPv4 to CGNAT: clear stale direct IP so BBR QUIC takes over
+                // Router rotated from Direct Public IPv4 to CGNAT: clear stale direct IP so QUIC takes over
                 let old_direct = guard.direct_java_endpoint.take();
                 if guard.java_endpoint == old_direct {
                     guard.java_endpoint = None;
                     guard.relay_region = None;
                     guard.latency_ms = None;
                     guard.message =
-                        "IP Wi-Fi berubah — menyambung otomatis ke AetherNet BBR QUIC tercepat..."
+                        "IP Wi-Fi berubah — menyambung otomatis ke AetherNet QUIC tercepat..."
                             .to_string();
                 }
             }
@@ -332,7 +332,7 @@ impl AutonomousNetworkHandle {
 
 /// Starts the zero-website autonomous public networking stack for a Minecraft server:
 /// 1. Uses verified 0-Relay Direct Public IPv4 when non-CGNAT UPnP/NAT-PMP succeeds, otherwise
-///    launches the embedded BBR-tuned QUIClime edge automatically.
+///    launches the embedded Cubic anti-bufferbloat QUIClime edge automatically.
 /// 2. Continuously watches OS routing table (every 4s, zero packets) + periodic 60s STUN public IPv4
 ///    check + 20m UPnP/NAT-PMP lease renewal so turning Wi-Fi off/on, switching Wi-Fi, or ISP IP
 ///    rotation automatically re-maps router ports, rebinds QUIC/Direct transport, and notifies the
@@ -396,10 +396,10 @@ where
             if preflight_direct_v4.is_some() {
                 format!("AetherNet Direct Public IPv4 aktif via {mapper} (0 Relay — latensi minimum)")
             } else {
-                "Mengaktifkan AetherNet Mandiri (BBR QUIC Edge tercepat)...".to_string()
+                "Mengaktifkan AetherNet Mandiri (QUIC Edge tercepat)...".to_string()
             }
         } else {
-            "Mengaktifkan AetherNet Mandiri (UPnP/STUN + BBR QUIC Edge tercepat)...".to_string()
+            "Mengaktifkan AetherNet Mandiri (UPnP/STUN + QUIC Edge tercepat)...".to_string()
         },
         relay_region: if preflight_direct_v4.is_some() {
             Some(format!(
@@ -444,8 +444,8 @@ where
     let stopped = Arc::new(AtomicBool::new(false));
     cb(initial);
 
-    // 1. Start embedded pure-Rust BBR QUIClime edge ONLY when 0-Relay Direct Public IPv4 is not
-    // already confirmed — never overwrite verified Direct Public IPv4 with an overseas relay!
+    // 1. Start embedded pure-Rust Cubic anti-bufferbloat QUIClime edge ONLY when 0-Relay Direct
+    // Public IPv4 is not already confirmed — never overwrite verified Direct Public IPv4!
     let initial_quiclime = if preflight_direct_v4.is_some() {
         QuiclimeHandle::idle()
     } else {

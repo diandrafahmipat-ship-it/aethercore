@@ -166,17 +166,17 @@ fn properties_and_paper_chunk_patcher_preserve_comments_and_scale_threads() {
     assert_eq!(parsed["chunk-system"]["io-threads"].as_u64(), Some(2));
     assert_eq!(
         parsed["chunk-loading-basic"]["player-max-chunk-send-rate"].as_f64(),
-        Some(25.0)
+        Some(16.0)
     );
     assert_eq!(
         parsed["chunk-loading-basic"]["player-max-chunk-generate-rate"].as_f64(),
-        Some(12.0)
+        Some(10.0)
     );
     assert_eq!(
         parsed["chunk-loading-advanced"]["player-max-concurrent-chunk-generates"].as_u64(),
         Some(1)
     );
-    assert_eq!(parsed["misc"]["compression-level"].as_u64(), Some(6));
+    assert_eq!(parsed["misc"]["compression-level"].as_u64(), Some(7));
 }
 
 #[test]
@@ -596,7 +596,7 @@ fn viaversion_and_viabackwards_crafting_crash_patchers_and_modrinth_release_pref
     );
     assert_eq!(
         paper["chunk-loading-basic"]["player-max-chunk-send-rate"].as_f64(),
-        Some(25.0)
+        Some(16.0)
     );
 
     // Modrinth MUST pick stable `release` over newer `beta` SNAPSHOT build
@@ -902,12 +902,13 @@ fn quiclime_wire_framing_and_geyser_nethernet_hybrid_tuning() {
         Some("https://agent.warden.cloud")
     );
     assert_eq!(gy["gameplay"]["forward-player-ping"].as_bool(), Some(false));
-    assert_eq!(gy["gameplay"]["max-visible-custom-skulls"].as_i64(), Some(32));
+    assert_eq!(gy["gameplay"]["max-visible-custom-skulls"].as_i64(), Some(16));
     assert_eq!(gy["advanced"]["cache-images"].as_i64(), Some(7));
+    assert_eq!(gy["advanced"]["scoreboard-packet-threshold"].as_i64(), Some(20));
     assert_eq!(gy["advanced"]["java"]["use-direct-connection"].as_bool(), Some(true));
     assert_eq!(gy["advanced"]["java"]["disable-compression"].as_bool(), Some(true));
     assert_eq!(gy["advanced"]["bedrock"]["compression-level"].as_i64(), Some(6));
-    assert_eq!(gy["advanced"]["bedrock"]["mtu"].as_i64(), Some(1350));
+    assert_eq!(gy["advanced"]["bedrock"]["mtu"].as_i64(), Some(1280));
     assert_eq!(
         gy["advanced"]["bedrock"]["validate-bedrock-login"].as_bool(),
         Some(false)
@@ -1048,11 +1049,12 @@ fn app_service_migrates_legacy_playit_servers_to_aether_direct_once() {
     repo.upsert_server(&legacy).unwrap();
     drop(repo);
 
-    // First AppService::initialize migrates PlayitTunnel -> AetherDirect + v1.0.11 WAN anti-lag defaults
+    // First AppService::initialize migrates PlayitTunnel -> AetherDirect + v1.0.11/v1.0.13 WAN anti-lag defaults
     let svc = AppService::initialize(dir.path().to_path_buf(), Arc::new(NoopEventSink)).unwrap();
     let migrated = svc.repo.get_server(&legacy.id).unwrap().unwrap();
     assert_eq!(migrated.network.mode, NetworkMode::AetherDirect);
-    assert_eq!(migrated.performance.view_distance, 10);
+    assert_eq!(migrated.performance.view_distance, 8);
+    assert_eq!(migrated.performance.simulation_distance, 5);
     assert_eq!(migrated.crossplay.network_compression_threshold, 64);
 
     // If user later explicitly opts back into PlayitTunnel, subsequent startups MUST respect it
@@ -1538,4 +1540,213 @@ fn mc26_datapack_healer_upgrades_worldpainter_zip_and_preserves_custom_height() 
     );
     assert!(is_deterministic_startup_error(dp_err));
 }
+
+#[test]
+fn v13_zero_lag_tall_world_spigot_bukkit_paper_and_migration_invariants() {
+    use std::fs::File;
+    use std::io::Write;
+    use std::sync::Arc;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    use aethercore_lib::application::app_service::AppService;
+    use aethercore_lib::application::events::NoopEventSink;
+    use aethercore_lib::domain::ports::ServerRepository;
+    use aethercore_lib::domain::server::{
+        CrossPlayConfig, NetworkConfig, RuntimeReliabilityConfig, ServerEngine, ServerInstance,
+    };
+    use aethercore_lib::infrastructure::crossplay::config_patcher::{
+        patch_bukkit_yaml, patch_paper_global_yaml_for_height, patch_paper_world_defaults_yaml,
+        patch_spigot_yaml, sync_all_server_configs,
+    };
+    use aethercore_lib::infrastructure::crossplay::datapack_healer::detect_world_max_height;
+    use aethercore_lib::infrastructure::storage::sqlite_repo::SqliteRepository;
+
+    let tmp = tempdir().unwrap();
+    let server_dir = tmp.path().join("luxyn");
+    let world_dir = server_dir.join("imported-8423");
+    let dp_dir = world_dir.join("datapacks");
+    std::fs::create_dir_all(&dp_dir).unwrap();
+
+    // 1. Standard world defaults to 384 height
+    assert_eq!(detect_world_max_height(&world_dir), 384);
+
+    // 2. WorldPainter 1024-block ZIP datapack is detected accurately
+    let wp_zip = dp_dir.join("worldpainter.zip");
+    {
+        let f = File::create(&wp_zip).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zw.start_file("data/minecraft/dimension_type/overworld.json", opts)
+            .unwrap();
+        zw.write_all(br#"{"min_y":0,"height":1024,"logical_height":1024}"#)
+            .unwrap();
+        zw.finish().unwrap();
+    }
+    assert_eq!(detect_world_max_height(&world_dir), 1024);
+
+    // 3. Adaptive Paper global pacing: 16.0 normal vs 9.0 tall (>384 blocks)
+    let perf = PerformanceConfig::default();
+    let normal_global: serde_yaml::Value =
+        serde_yaml::from_str(&patch_paper_global_yaml_for_height("", &perf, 12, 384).unwrap())
+            .unwrap();
+    assert_eq!(
+        normal_global["chunk-loading-basic"]["player-max-chunk-send-rate"].as_f64(),
+        Some(16.0)
+    );
+    let tall_global: serde_yaml::Value =
+        serde_yaml::from_str(&patch_paper_global_yaml_for_height("", &perf, 12, 1024).unwrap())
+            .unwrap();
+    assert_eq!(
+        tall_global["chunk-loading-basic"]["player-max-chunk-send-rate"].as_f64(),
+        Some(9.0)
+    );
+    assert_eq!(
+        tall_global["chunk-loading-basic"]["player-max-chunk-generate-rate"].as_f64(),
+        Some(8.0)
+    );
+    assert_eq!(tall_global["misc"]["compression-level"].as_u64(), Some(7));
+
+    // 4. Official Paper 26.x paper-world-defaults.yml schema: nested despawn-ranges, tracking-range-y, container-update=1
+    let pwd: serde_yaml::Value =
+        serde_yaml::from_str(&patch_paper_world_defaults_yaml("").unwrap()).unwrap();
+    assert_eq!(
+        pwd["entities"]["spawning"]["despawn-ranges"]["monster"]["soft"]["horizontal"].as_u64(),
+        Some(28)
+    );
+    assert_eq!(
+        pwd["entities"]["spawning"]["despawn-ranges"]["monster"]["soft"]["vertical"].as_u64(),
+        Some(32)
+    );
+    assert_eq!(
+        pwd["entities"]["spawning"]["despawn-ranges"]["monster"]["hard"]["horizontal"].as_u64(),
+        Some(80)
+    );
+    assert_eq!(
+        pwd["entities"]["spawning"]["despawn-ranges"]["monster"]["hard"]["vertical"].as_u64(),
+        Some(128)
+    );
+    assert_eq!(
+        pwd["entities"]["tracking-range-y"]["enabled"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        pwd["entities"]["tracking-range-y"]["monster"].as_u64(),
+        Some(48)
+    );
+    assert_eq!(
+        pwd["entities"]["tracking-range-y"]["player"].as_u64(),
+        Some(64)
+    );
+    assert_eq!(
+        pwd["entities"]["behavior"]["inactive-mob-goal-selector-throttle-rate"].as_u64(),
+        Some(4)
+    );
+    assert_eq!(
+        pwd["entities"]["spawning"]["alt-item-despawn-rate"]["items"]["cobblestone"].as_u64(),
+        Some(300)
+    );
+    assert_eq!(pwd["hopper"]["cooldown-when-full"].as_bool(), Some(true));
+    assert_eq!(pwd["tick-rates"]["container-update"].as_u64(), Some(1));
+
+    // 5. Spigot & Bukkit entity/mob anti-flood tuning
+    let spigot: serde_yaml::Value = serde_yaml::from_str(&patch_spigot_yaml("").unwrap()).unwrap();
+    assert_eq!(
+        spigot["world-settings"]["default"]["merge-radius"]["item"].as_f64(),
+        Some(4.0)
+    );
+    assert_eq!(
+        spigot["world-settings"]["default"]["entity-activation-range"]["monsters"].as_u64(),
+        Some(24)
+    );
+    assert_eq!(
+        spigot["world-settings"]["default"]["entity-activation-range"]["tick-inactive-villagers"]
+            .as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        spigot["world-settings"]["default"]["entity-tracking-range"]["players"].as_u64(),
+        Some(48)
+    );
+    assert_eq!(
+        spigot["world-settings"]["default"]["mob-spawn-range"].as_u64(),
+        Some(5)
+    );
+    assert_eq!(
+        spigot["world-settings"]["default"]["nerf-spawner-mobs"].as_bool(),
+        Some(true)
+    );
+
+    let bukkit: serde_yaml::Value = serde_yaml::from_str(&patch_bukkit_yaml("").unwrap()).unwrap();
+    assert_eq!(bukkit["spawn-limits"]["monsters"].as_u64(), Some(35));
+    assert_eq!(bukkit["spawn-limits"]["animals"].as_u64(), Some(8));
+    assert_eq!(bukkit["ticks-per"]["monster-spawns"].as_u64(), Some(4));
+
+    // 6. Full sync_all_server_configs writes server.properties, bukkit.yml, spigot.yml, paper-global.yml (9.0 tall!) & paper-world-defaults.yml
+    let now = chrono::Utc::now();
+    let srv = ServerInstance {
+        id: "srv-luxyn".into(),
+        name: "Luxyn".into(),
+        slug: "luxyn".into(),
+        engine: ServerEngine::Paper,
+        minecraft_version: "26.3".into(),
+        jar_filename: "paper-26.3.jar".into(),
+        server_dir: server_dir.to_string_lossy().to_string(),
+        active_world: "imported-8423".into(),
+        motd: "Luxyn".into(),
+        max_players: 20,
+        difficulty: "normal".into(),
+        gamemode: "survival".into(),
+        whitelist_enabled: false,
+        engine_build: Some("278".into()),
+        java_path: None,
+        crossplay: CrossPlayConfig::default(),
+        network: NetworkConfig::default(),
+        performance: PerformanceConfig {
+            view_distance: 10,
+            simulation_distance: 6,
+            ..PerformanceConfig::default()
+        },
+        reliability: RuntimeReliabilityConfig::default(),
+        created_at: now,
+        updated_at: now,
+    };
+    sync_all_server_configs(&srv, 12).unwrap();
+    let props = std::fs::read_to_string(server_dir.join("server.properties")).unwrap();
+    assert!(props.contains("entity-broadcast-range-percentage=50"));
+    assert!(props.contains("rate-limit=0"));
+    assert!(server_dir.join("bukkit.yml").exists());
+    assert!(server_dir.join("spigot.yml").exists());
+    let written_global: serde_yaml::Value = serde_yaml::from_str(
+        &std::fs::read_to_string(server_dir.join("config").join("paper-global.yml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        written_global["chunk-loading-basic"]["player-max-chunk-send-rate"].as_f64(),
+        Some(9.0)
+    );
+
+    // 7. One-time v1.0.13 migration clamps legacy 10/6 servers to 8/5 once, then respects user overrides
+    let app_dir = tmp.path().join("appdata");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    {
+        let repo = SqliteRepository::open(&app_dir.join("aethercore.db")).unwrap();
+        repo.upsert_server(&srv).unwrap();
+    }
+    let svc1 = AppService::initialize(app_dir.clone(), Arc::new(NoopEventSink)).unwrap();
+    let migrated = svc1.repo.get_server("srv-luxyn").unwrap().unwrap();
+    assert_eq!(migrated.performance.view_distance, 8);
+    assert_eq!(migrated.performance.simulation_distance, 5);
+
+    // User manually raises view_distance to 10 later — second initialize must NOT overwrite it
+    let mut customized = migrated;
+    customized.performance.view_distance = 10;
+    svc1.repo.upsert_server(&customized).unwrap();
+    drop(svc1);
+
+    let svc2 = AppService::initialize(app_dir, Arc::new(NoopEventSink)).unwrap();
+    let after_second = svc2.repo.get_server("srv-luxyn").unwrap().unwrap();
+    assert_eq!(after_second.performance.view_distance, 10);
+}
+
 

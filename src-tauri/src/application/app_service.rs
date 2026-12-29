@@ -53,7 +53,9 @@ use crate::infrastructure::crossplay::config_patcher::{
     sync_all_server_configs, sync_all_server_configs_with_advertise,
     sync_geyser_config_with_advertise, write_eula,
 };
-use crate::infrastructure::crossplay::datapack_healer::heal_world_datapacks_for_mc26;
+use crate::infrastructure::crossplay::datapack_healer::{
+    detect_world_max_height, heal_world_datapacks_for_mc26,
+};
 use crate::infrastructure::crossplay::installer::{
     ensure_click_guard_plugin, has_luckperms_installed, heal_unstable_via_snapshots,
     install_crossplay_suite, install_curated_addon,
@@ -506,6 +508,32 @@ impl AppService {
             let _ = repo.set_setting_json("migration.v11_anti_lag_network_ram", "true");
         }
 
+        // One-time v1.0.13 zero-lag migration: clamp legacy heavy view/simulation distances
+        // (e.g. 10/6 on older servers or 1024-block tall maps) to snappy 8/5 residential WAN bounds.
+        if repo
+            .get_setting_json("migration.v13_zero_lag_world_tuning")?
+            .is_none()
+        {
+            if let Ok(servers) = repo.list_servers() {
+                for mut srv in servers {
+                    let mut changed = false;
+                    if srv.performance.view_distance > 8 {
+                        srv.performance.view_distance = 8;
+                        changed = true;
+                    }
+                    if srv.performance.simulation_distance > 5 {
+                        srv.performance.simulation_distance = 5;
+                        changed = true;
+                    }
+                    if changed {
+                        srv.updated_at = Utc::now();
+                        let _ = repo.upsert_server(&srv);
+                    }
+                }
+            }
+            let _ = repo.set_setting_json("migration.v13_zero_lag_world_tuning", "true");
+        }
+
         let svc = Arc::new(Self {
             app_data_dir,
             repo,
@@ -544,13 +572,13 @@ impl AppService {
 
     /// Launches background telemetry, auto-backup, TPS poller, and scheduled maintenance restart loops.
     pub fn start_background_tasks(self: &Arc<Self>) {
-        // 1. Telemetry loop (every 2 seconds)
+        // 1. Telemetry loop (every 3 seconds; disk/thermal polling throttled internally inside HardwareMonitor)
         {
             let svc = Arc::downgrade(self);
             tokio::spawn(async move {
                 let mut tick_count: u64 = 0;
                 loop {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    tokio::time::sleep(Duration::from_secs(3)).await;
                     let Some(svc) = svc.upgrade() else {
                         break;
                     };
@@ -590,7 +618,7 @@ impl AppService {
                         svc.events.emit_server_metrics(metrics);
 
                         // Poll TPS every 30s on Paper/Purpur/Folia while online
-                        if tick_count % 15 == 0 {
+                        if tick_count % 10 == 0 {
                             let status = *handle.status.read().await;
                             if status == ServerStatus::Online {
                                 if let Ok(Some(srv)) = svc.repo.get_server(&handle.server_id) {
@@ -1726,6 +1754,21 @@ impl AppService {
         // 5. Sync configs (including exact Geyser `advertise-addresses`) + generate optimized JVM flags
         let telemetry = self.get_host_telemetry();
         sync_all_server_configs_with_advertise(&server, telemetry.cpu_cores, &advertised_endpoints)?;
+        let world_max_height = detect_world_max_height(&active_world_dir);
+        if world_max_height > 384 {
+            let line = self
+                .logs
+                .push(
+                    server_id,
+                    LogLevel::System,
+                    format!(
+                        "[AetherCore Anti-Lag] Dunia tinggi ({world_max_height} blok) terdeteksi pada '{}' — mengaktifkan chunk pacing adaptif (9 chunks/dtk), kompresi libdeflate lvl 7, vertical entity tracking-range-y, & mob-cap anti-flood (Java & Bedrock).",
+                        server.active_world
+                    ),
+                )
+                .await;
+            self.events.emit_console_log(line);
+        }
         let (_rec, safe_max_mb) = self.hardware.recommended_ram_bounds_mb();
         let jvm_args = build_jvm_flags(&server.performance, java_info.major_version, safe_max_mb)?;
 
@@ -2933,7 +2976,10 @@ impl AppService {
         if server.crossplay.enabled && server.crossplay.install_geyser {
             let _ = sync_geyser_config_with_advertise(&server, &advertised);
             if let Some(handle) = self.running.read().await.get(server_id).cloned() {
-                let _ = handle.send_command("geyser reload").await;
+                let no_players_online = handle.players.read().await.is_empty();
+                if !advertised.is_empty() || no_players_online {
+                    let _ = handle.send_command("geyser reload").await;
+                }
             }
         }
 

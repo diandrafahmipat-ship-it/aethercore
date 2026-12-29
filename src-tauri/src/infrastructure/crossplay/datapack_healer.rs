@@ -944,3 +944,74 @@ pub fn heal_world_datapacks_for_mc26(
 
     Ok(results)
 }
+
+/// Scans `<world_dir>/datapacks/` for custom `dimension_type` JSONs and returns the maximum
+/// configured vertical world `height` (defaults to standard Overworld `384`).
+/// Used to adapt chunk streaming rate for tall custom worlds (e.g. WorldPainter `height: 1024`,
+/// which produces ~2.7x–4x larger chunk packets per chunk).
+pub fn detect_world_max_height(world_dir: &Path) -> i64 {
+    let mut max_height = 384i64;
+    let datapacks_dir = world_dir.join("datapacks");
+    let Ok(entries) = std::fs::read_dir(&datapacks_dir) else {
+        return max_height;
+    };
+
+    for path in entries.filter_map(Result::ok).map(|e| e.path()) {
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+        {
+            if let Ok(file) = File::open(&path) {
+                if let Ok(mut archive) = ZipArchive::new(file) {
+                    for i in 0..archive.len() {
+                        let Ok(mut entry) = archive.by_index(i) else {
+                            continue;
+                        };
+                        if entry.is_dir() || entry.size() > MAX_DIMENSION_JSON_BYTES as u64 {
+                            continue;
+                        }
+                        let Ok(safe_rel) = sanitize_relative_path(entry.name()) else {
+                            continue;
+                        };
+                        if !is_dimension_type_json_path(&safe_rel) {
+                            continue;
+                        }
+                        let mut raw_text = String::new();
+                        if entry.read_to_string(&mut raw_text).is_ok() {
+                            let (_, h, _) = extract_geometry_from_json(&raw_text);
+                            if h > max_height {
+                                max_height = h;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if path.is_dir() {
+            let data_dir = path.join("data");
+            if !data_dir.is_dir() {
+                continue;
+            }
+            for entry in WalkDir::new(&data_dir).into_iter().filter_map(Result::ok) {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let Ok(rel) = entry.path().strip_prefix(&path) else {
+                    continue;
+                };
+                if !is_dimension_type_json_path(rel) {
+                    continue;
+                }
+                if let Ok(raw_text) = std::fs::read_to_string(entry.path()) {
+                    let (_, h, _) = extract_geometry_from_json(&raw_text);
+                    if h > max_height {
+                        max_height = h;
+                    }
+                }
+            }
+        }
+    }
+
+    max_height
+}

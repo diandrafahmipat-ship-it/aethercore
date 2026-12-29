@@ -108,23 +108,29 @@ fn friendly_region_label(id: &str, host: &str) -> String {
 }
 
 async fn probe_edge_tcp_rtt(host: &str, port: u16) -> Option<u32> {
-    let start = Instant::now();
-    let res = tokio::time::timeout(
-        Duration::from_millis(1200),
-        TcpStream::connect((host, port)),
-    )
-    .await;
-    match res {
-        Ok(Ok(stream)) => {
+    // Take median of 3 fast probes so cold-start DNS/ARP jitter never picks a congested PoP.
+    let mut samples = Vec::with_capacity(3);
+    for _ in 0..3 {
+        let start = Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_millis(1200),
+            TcpStream::connect((host, port)),
+        )
+        .await;
+        if let Ok(Ok(stream)) = res {
             let _ = stream.set_nodelay(true);
-            Some(start.elapsed().as_millis().min(u32::MAX as u128) as u32)
+            samples.push(start.elapsed().as_millis().min(u32::MAX as u128) as u32);
         }
-        _ => None,
     }
+    if samples.is_empty() {
+        return None;
+    }
+    samples.sort_unstable();
+    Some(samples[samples.len() / 2])
 }
 
 /// Discovers and benchmarks all global QUIClime edges in parallel (plus broker recommendation)
-/// and returns candidates strictly ordered from lowest RTT (ms) to highest.
+/// and returns candidates strictly ordered from lowest median RTT (ms) to highest.
 pub async fn benchmark_fastest_edges(http: &HttpClient) -> Vec<EdgeCandidate> {
     let broker_fut = async {
         tokio::time::timeout(
@@ -211,14 +217,19 @@ fn build_quinn_client_config() -> DomainResult<ClientConfig> {
     if let Ok(idle) = IdleTimeout::try_from(Duration::from_secs(30)) {
         transport.max_idle_timeout(Some(idle));
     }
-    // BBR measures real bottleneck bandwidth & minimum RTT without ever filling ISP router buffers
-    // (eliminates residential Wi-Fi/IndiHome bufferbloat lag spikes caused by Cubic).
-    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
-    transport.initial_rtt(Duration::from_millis(35));
-    // Tight game-latency flow-control windows (256 KiB stream / 512 KiB send / 1 MiB recv)
-    // prevent Paper chunk bursts from queuing megabytes ahead of interactive combat/movement packets.
-    transport.stream_receive_window(VarInt::from_u32(256 * 1024));
-    transport.receive_window(VarInt::from_u32(1024 * 1024));
+    // Production RFC 8312 CUBIC with RFC 9002 initial window (14,720 bytes = ~10 packets):
+    // Avoids upstream quinn-proto 0.11.19 experimental BBR's STARTUP unbounded-cwnd bug
+    // (`cwnd_gain < target_window` + 240 KB initial burst) which flooded residential Wi-Fi/PPPoE uplinks.
+    let mut cubic = quinn::congestion::CubicConfig::default();
+    cubic.initial_window(14_720);
+    transport.congestion_controller_factory(Arc::new(cubic));
+    transport.initial_rtt(Duration::from_millis(45));
+    // Lock fragmentation-free 1280-byte QUIC MTU (safe on every PPPoE 1492, CGNAT, and 4G/5G NAT64 link)
+    transport.initial_mtu(1280);
+    transport.mtu_discovery_config(None);
+    // Low-bufferbloat flow windows keep interactive combat/movement packets crisp behind chunk streaming.
+    transport.stream_receive_window(VarInt::from_u32(512 * 1024));
+    transport.receive_window(VarInt::from_u32(2 * 1024 * 1024));
     transport.send_window(512 * 1024);
 
     client_cfg.transport_config(Arc::new(transport));
@@ -599,8 +610,7 @@ where
 }
 
 /// Proxies one incoming remote Minecraft player QUIC stream to `127.0.0.1:<local_java_port>`
-/// with `TCP_NODELAY = true` and immediate 4 KiB chunk flushing so small interactive packets
-/// (movement, combat, keepalive) are never coalesced behind queued bulk chunks.
+/// with `TCP_NODELAY = true` and 16 KiB zero-overhead direct read/write loops.
 async fn proxy_player_stream(
     mut quic_send: quinn::SendStream,
     mut quic_recv: quinn::RecvStream,
@@ -616,28 +626,20 @@ async fn proxy_player_stream(
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
 
     let c2s = async {
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; 16384];
         while let Ok(Some(n)) = quic_recv.read(&mut buf).await {
-            if n == 0 {
+            if n == 0 || tcp_write.write_all(&buf[..n]).await.is_err() {
                 break;
             }
-            if tcp_write.write_all(&buf[..n]).await.is_err() {
-                break;
-            }
-            let _ = tcp_write.flush().await;
         }
         let _ = tcp_write.shutdown().await;
     };
     let s2c = async {
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; 16384];
         while let Ok(n) = tcp_read.read(&mut buf).await {
-            if n == 0 {
+            if n == 0 || quic_send.write_all(&buf[..n]).await.is_err() {
                 break;
             }
-            if quic_send.write_all(&buf[..n]).await.is_err() {
-                break;
-            }
-            let _ = quic_send.flush().await;
         }
         let _ = quic_send.finish();
     };

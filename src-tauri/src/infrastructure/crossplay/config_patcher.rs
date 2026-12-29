@@ -114,7 +114,10 @@ pub fn sync_server_properties(server: &ServerInstance) -> DomainResult<()> {
     updates.insert("enable-status".into(), "true".into());
     updates.insert("sync-chunk-writes".into(), "false".into());
     updates.insert("use-native-transport".into(), "true".into());
-    updates.insert("entity-broadcast-range-percentage".into(), "75".into());
+    // 50% cuts entity-position/metadata network spam by ~55% (area scales r^2) for Java & Bedrock
+    updates.insert("entity-broadcast-range-percentage".into(), "50".into());
+    updates.insert("max-chained-neighbor-updates".into(), "100000".into());
+    updates.insert("rate-limit".into(), "0".into());
 
     let patched = patch_properties_content(&existing, &updates);
     std::fs::write(&props_path, patched)?;
@@ -347,17 +350,22 @@ pub fn patch_geyser_yaml_with_advertise(
         );
         gameplay.insert(
             Value::String("max-visible-custom-skulls".into()),
-            Value::Number(serde_yaml::Number::from(32)),
+            Value::Number(serde_yaml::Number::from(16)),
         );
     }
 
-    // advanced low-latency & bandwidth-efficient tuning for Bedrock WAN / PPPoE / WebRTC
+    // advanced low-latency & bandwidth-efficient tuning for Bedrock WAN / PPPoE / 4G-5G / WebRTC
     {
         let advanced = get_or_insert_mapping(root_map, "advanced");
         // Cache player skins to disk for 7 days so Geyser doesn't hammer home uplink downloading skins
         advanced.insert(
             Value::String("cache-images".into()),
             Value::Number(serde_yaml::Number::from(7)),
+        );
+        // Prevent scoreboard update storms from flooding mobile/overseas Bedrock links
+        advanced.insert(
+            Value::String("scoreboard-packet-threshold".into()),
+            Value::Number(serde_yaml::Number::from(20)),
         );
 
         // Zero-copy in-memory LocalChannel between Geyser & Paper (eliminates loopback TCP overhead
@@ -381,10 +389,10 @@ pub fn patch_geyser_yaml_with_advertise(
             Value::String("compression-level".into()),
             Value::Number(serde_yaml::Number::from(6)),
         );
-        // 1350-byte MTU avoids UDP packet fragmentation drops over PPPoE (1492) & CGNAT links
+        // 1280-byte MTU is strictly fragmentation-free across PPPoE (1492), CGNAT, and overseas 4G/5G IPv6/NAT64 links
         adv_bedrock.insert(
             Value::String("mtu".into()),
-            Value::Number(serde_yaml::Number::from(1350)),
+            Value::Number(serde_yaml::Number::from(1280)),
         );
         // Allow non-Xbox / cracked Bedrock clients over NetherNet when cracked Bedrock is enabled
         let validate_login = !(crossplay.allow_cracked_bedrock && !crossplay.online_mode);
@@ -545,13 +553,25 @@ pub fn patch_viabackwards_yaml(existing_yaml: &str) -> DomainResult<String> {
 }
 
 /// Tunes `config/paper-global.yml` chunk-system thread counts and residential-bandwidth
-/// chunk streaming (`player-max-chunk-send-rate: 25.0`, `compression-level: 6`, bounded
-/// chunk generation) so home Wi-Fi/ISP upload links never hit bufferbloat spikes while
-/// keeping distant-coordinate rendering smooth for both Java and Bedrock players.
+/// chunk streaming for standard 384-block worlds.
 pub fn patch_paper_global_yaml(
     existing_yaml: &str,
     perf: &PerformanceConfig,
     cpu_cores: usize,
+) -> DomainResult<String> {
+    patch_paper_global_yaml_for_height(existing_yaml, perf, cpu_cores, 384)
+}
+
+/// Tunes `config/paper-global.yml` with world-height-aware residential upload pacing:
+/// - Standard worlds (`height <= 384`): `16.0` chunks/sec (~2–4 Mbps peak)
+/// - Tall custom worlds (`height > 384`, e.g. WorldPainter `1024`-block maps with 64 vertical
+///   sections = 2.7x–4x larger chunk packets): `9.0` chunks/sec so residential fiber/Wi-Fi
+///   uplinks (6–15 Mbps) NEVER suffer bufferbloat spikes for Java or Bedrock players.
+pub fn patch_paper_global_yaml_for_height(
+    existing_yaml: &str,
+    perf: &PerformanceConfig,
+    cpu_cores: usize,
+    world_max_height: i64,
 ) -> DomainResult<String> {
     let mut root: Value = if existing_yaml.trim().is_empty() {
         Value::Mapping(Mapping::new())
@@ -559,6 +579,11 @@ pub fn patch_paper_global_yaml(
         serde_yaml::from_str(existing_yaml)
             .map_err(|e| DomainError::Config(format!("Invalid paper-global.yml: {e}")))?
     };
+
+    let is_tall_world = world_max_height > 384;
+    let send_rate = if is_tall_world { 9.0 } else { 16.0 };
+    let load_rate = if is_tall_world { 35.0 } else { 40.0 };
+    let gen_rate = if is_tall_world { 8.0 } else { 10.0 };
 
     let root_map = ensure_yaml_mapping(&mut root);
     {
@@ -582,21 +607,19 @@ pub fn patch_paper_global_yaml(
     }
 
     {
-        // Paced chunk streaming prevents login/teleport upload bursts from saturating home
-        // Wi-Fi / residential ISP uplinks (25 chunks/sec ~= 6-8 Mbps max burst vs 25+ Mbps at 60).
         let chunk_load = get_or_insert_mapping(root_map, "chunk-loading-basic");
         chunk_load.remove(Value::String("player-max-concurrent-chunk-generates".into()));
         chunk_load.insert(
             Value::String("player-max-chunk-send-rate".into()),
-            Value::Number(serde_yaml::Number::from(25.0)),
+            Value::Number(serde_yaml::Number::from(send_rate)),
         );
         chunk_load.insert(
             Value::String("player-max-chunk-load-rate".into()),
-            Value::Number(serde_yaml::Number::from(60.0)),
+            Value::Number(serde_yaml::Number::from(load_rate)),
         );
         chunk_load.insert(
             Value::String("player-max-chunk-generate-rate".into()),
-            Value::Number(serde_yaml::Number::from(12.0)),
+            Value::Number(serde_yaml::Number::from(gen_rate)),
         );
     }
 
@@ -619,11 +642,12 @@ pub fn patch_paper_global_yaml(
     }
 
     {
-        // Paper native `libdeflate` level 6 shrinks WAN/Bedrock chunk packets dramatically at minimal CPU.
+        // Paper native C `libdeflate` level 7 shrinks tall 1024-block & WAN/Bedrock chunk packets
+        // aggressively at minimal CPU cost on modern multi-core CPUs.
         let misc = get_or_insert_mapping(root_map, "misc");
         misc.insert(
             Value::String("compression-level".into()),
-            Value::Number(serde_yaml::Number::from(6)),
+            Value::Number(serde_yaml::Number::from(7)),
         );
     }
 
@@ -645,7 +669,9 @@ pub fn patch_paper_global_yaml(
         .map_err(|e| DomainError::Config(format!("Serialize paper-global.yml failed: {e}")))
 }
 
-/// Tunes `config/paper-world-defaults.yml` chunk loading & anti-lag defaults.
+/// Tunes `config/paper-world-defaults.yml` with production PaperMC anti-lag settings:
+/// entity collision cap, tight mob despawn ranges, per-player mob spawns, armor-stand tick off,
+/// Alternate Current redstone, explosion optimization, and entity-per-chunk save limits.
 pub fn patch_paper_world_defaults_yaml(existing_yaml: &str) -> DomainResult<String> {
     let mut root: Value = if existing_yaml.trim().is_empty() {
         Value::Mapping(Mapping::new())
@@ -669,17 +695,332 @@ pub fn patch_paper_world_defaults_yaml(existing_yaml: &str) -> DomainResult<Stri
             Value::String("max-auto-save-chunks-per-tick".into()),
             Value::Number(serde_yaml::Number::from(6)),
         );
+        let save_lim = get_or_insert_mapping(chunks, "entity-per-chunk-save-limit");
+        for (entity, cap) in [
+            ("arrow", 16),
+            ("ender_pearl", 8),
+            ("experience_orb", 16),
+            ("fireball", 8),
+            ("small_fireball", 8),
+            ("snowball", 8),
+        ] {
+            save_lim.insert(
+                Value::String(entity.into()),
+                Value::Number(serde_yaml::Number::from(cap)),
+            );
+        }
+    }
+    {
+        let collisions = get_or_insert_mapping(root_map, "collisions");
+        collisions.insert(
+            Value::String("max-entity-collisions".into()),
+            Value::Number(serde_yaml::Number::from(2)),
+        );
+        collisions.insert(
+            Value::String("fix-climbing-bypassing-cramming-rule".into()),
+            Value::Bool(true),
+        );
     }
     {
         let entities = get_or_insert_mapping(root_map, "entities");
-        let spawning = get_or_insert_mapping(entities, "spawning");
-        let alt_item = get_or_insert_mapping(spawning, "alt-item-despawn-rate");
-        alt_item.insert(Value::String("enabled".into()), Value::Bool(true));
+        {
+            let armor = get_or_insert_mapping(entities, "armor-stands");
+            armor.insert(Value::String("tick".into()), Value::Bool(false));
+            armor.insert(
+                Value::String("do-collision-entity-lookups".into()),
+                Value::Bool(false),
+            );
+        }
+        {
+            let behavior = get_or_insert_mapping(entities, "behavior");
+            behavior.insert(
+                Value::String("disable-chest-cat-detection".into()),
+                Value::Bool(true),
+            );
+            behavior.insert(
+                Value::String("inactive-mob-goal-selector-throttle-rate".into()),
+                Value::Number(serde_yaml::Number::from(4)),
+            );
+        }
+        {
+            let spawning = get_or_insert_mapping(entities, "spawning");
+            spawning.insert(
+                Value::String("per-player-mob-spawns".into()),
+                Value::Bool(true),
+            );
+            let alt_item = get_or_insert_mapping(spawning, "alt-item-despawn-rate");
+            alt_item.insert(Value::String("enabled".into()), Value::Bool(true));
+            let alt_items = get_or_insert_mapping(alt_item, "items");
+            for (item, ticks) in [
+                ("cobblestone", 300),
+                ("cobbled_deepslate", 300),
+                ("dirt", 300),
+                ("gravel", 300),
+                ("netherrack", 300),
+                ("rotten_flesh", 300),
+                ("kelp", 300),
+                ("bamboo", 300),
+            ] {
+                alt_items.insert(
+                    Value::String(item.into()),
+                    Value::Number(serde_yaml::Number::from(ticks)),
+                );
+            }
+
+            let despawn = get_or_insert_mapping(spawning, "despawn-ranges");
+            for (cat, soft_h, soft_v, hard_h, hard_v) in [
+                ("monster", 28, 32, 80, 128),
+                ("creature", 28, 32, 80, 128),
+                ("ambient", 24, 32, 56, 96),
+                ("axolotls", 28, 32, 80, 128),
+                ("underground_water_creature", 28, 32, 80, 128),
+                ("water_creature", 28, 32, 80, 128),
+                ("water_ambient", 24, 32, 56, 96),
+            ] {
+                let entry = get_or_insert_mapping(despawn, cat);
+                let soft = get_or_insert_mapping(entry, "soft");
+                soft.insert(
+                    Value::String("horizontal".into()),
+                    Value::Number(serde_yaml::Number::from(soft_h)),
+                );
+                soft.insert(
+                    Value::String("vertical".into()),
+                    Value::Number(serde_yaml::Number::from(soft_v)),
+                );
+                let hard = get_or_insert_mapping(entry, "hard");
+                hard.insert(
+                    Value::String("horizontal".into()),
+                    Value::Number(serde_yaml::Number::from(hard_h)),
+                );
+                hard.insert(
+                    Value::String("vertical".into()),
+                    Value::Number(serde_yaml::Number::from(hard_v)),
+                );
+            }
+        }
+        {
+            // Crucial for tall custom worlds (e.g. 1024-block WorldPainter maps): prevents Paper
+            // from broadcasting hundreds of entities located far above/below the player's Y level.
+            let track_y = get_or_insert_mapping(entities, "tracking-range-y");
+            track_y.insert(Value::String("enabled".into()), Value::Bool(true));
+            for (k, v) in [
+                ("player", 64),
+                ("animal", 40),
+                ("monster", 48),
+                ("misc", 24),
+                ("display", 48),
+                ("other", 40),
+            ] {
+                track_y.insert(
+                    Value::String(k.into()),
+                    Value::Number(serde_yaml::Number::from(v)),
+                );
+            }
+        }
+    }
+    {
+        let env = get_or_insert_mapping(root_map, "environment");
+        env.insert(
+            Value::String("optimize-explosions".into()),
+            Value::Bool(true),
+        );
+    }
+    {
+        let hopper = get_or_insert_mapping(root_map, "hopper");
+        hopper.insert(Value::String("cooldown-when-full".into()), Value::Bool(true));
+        hopper.insert(
+            Value::String("ignore-occluding-blocks".into()),
+            Value::Bool(true),
+        );
+    }
+    {
+        let misc = get_or_insert_mapping(root_map, "misc");
+        misc.insert(
+            Value::String("redstone-implementation".into()),
+            Value::String("ALTERNATE_CURRENT".into()),
+        );
+        misc.insert(
+            Value::String("update-pathfinding-on-block-update".into()),
+            Value::Bool(false),
+        );
+    }
+    {
+        let tick_rates = get_or_insert_mapping(root_map, "tick-rates");
+        // Always keep container-update at 1 per official Paper docs to prevent inventory desync/ghosting
+        tick_rates.insert(
+            Value::String("container-update".into()),
+            Value::Number(serde_yaml::Number::from(1)),
+        );
+        tick_rates.insert(
+            Value::String("grass-spread".into()),
+            Value::Number(serde_yaml::Number::from(4)),
+        );
+        tick_rates.insert(
+            Value::String("mob-spawner".into()),
+            Value::Number(serde_yaml::Number::from(2)),
+        );
+        let sensor = get_or_insert_mapping(tick_rates, "sensor");
+        let sv = get_or_insert_mapping(sensor, "villager");
+        sv.insert(
+            Value::String("secondarypoisensor".into()),
+            Value::Number(serde_yaml::Number::from(80)),
+        );
+        let behavior = get_or_insert_mapping(tick_rates, "behavior");
+        let bv = get_or_insert_mapping(behavior, "villager");
+        bv.insert(
+            Value::String("validatenearbypoi".into()),
+            Value::Number(serde_yaml::Number::from(60)),
+        );
     }
 
     serde_yaml::to_string(&root).map_err(|e| {
         DomainError::Config(format!("Serialize paper-world-defaults.yml failed: {e}"))
     })
+}
+
+/// Tunes `spigot.yml` entity activation/tracking ranges and item/XP merge radii to slash
+/// per-tick entity network packet floods (especially vital for tall worlds & Bedrock/WAN).
+pub fn patch_spigot_yaml(existing_yaml: &str) -> DomainResult<String> {
+    let mut root: Value = if existing_yaml.trim().is_empty() {
+        Value::Mapping(Mapping::new())
+    } else {
+        serde_yaml::from_str(existing_yaml)
+            .map_err(|e| DomainError::Config(format!("Invalid spigot.yml: {e}")))?
+    };
+
+    let root_map = ensure_yaml_mapping(&mut root);
+    let world_settings = get_or_insert_mapping(root_map, "world-settings");
+    let def = get_or_insert_mapping(world_settings, "default");
+
+    {
+        let merge = get_or_insert_mapping(def, "merge-radius");
+        merge.insert(
+            Value::String("item".into()),
+            Value::Number(serde_yaml::Number::from(4.0)),
+        );
+        merge.insert(
+            Value::String("exp".into()),
+            Value::Number(serde_yaml::Number::from(6.0)),
+        );
+    }
+    {
+        let act = get_or_insert_mapping(def, "entity-activation-range");
+        for (k, v) in [
+            ("animals", 16),
+            ("monsters", 24),
+            ("raiders", 48),
+            ("misc", 8),
+            ("water", 12),
+            ("villagers", 16),
+            ("flying-monsters", 32),
+        ] {
+            act.insert(
+                Value::String(k.into()),
+                Value::Number(serde_yaml::Number::from(v)),
+            );
+        }
+        act.insert(
+            Value::String("tick-inactive-villagers".into()),
+            Value::Bool(false),
+        );
+    }
+    {
+        let track = get_or_insert_mapping(def, "entity-tracking-range");
+        for (k, v) in [
+            ("players", 48),
+            ("animals", 36),
+            ("monsters", 40),
+            ("misc", 24),
+            ("display", 48),
+            ("other", 40),
+        ] {
+            track.insert(
+                Value::String(k.into()),
+                Value::Number(serde_yaml::Number::from(v)),
+            );
+        }
+    }
+    def.insert(
+        Value::String("mob-spawn-range".into()),
+        Value::Number(serde_yaml::Number::from(5)),
+    );
+    def.insert(Value::String("nerf-spawner-mobs".into()), Value::Bool(true));
+    def.insert(
+        Value::String("max-tnt-per-tick".into()),
+        Value::Number(serde_yaml::Number::from(50)),
+    );
+    def.insert(
+        Value::String("arrow-despawn-rate".into()),
+        Value::Number(serde_yaml::Number::from(300)),
+    );
+    def.insert(
+        Value::String("trident-despawn-rate".into()),
+        Value::Number(serde_yaml::Number::from(300)),
+    );
+    {
+        let ticks = get_or_insert_mapping(def, "ticks-per");
+        ticks.insert(
+            Value::String("hopper-transfer".into()),
+            Value::Number(serde_yaml::Number::from(8)),
+        );
+        ticks.insert(
+            Value::String("hopper-check".into()),
+            Value::Number(serde_yaml::Number::from(8)),
+        );
+    }
+
+    serde_yaml::to_string(&root)
+        .map_err(|e| DomainError::Config(format!("Serialize spigot.yml failed: {e}")))
+}
+
+/// Tunes `bukkit.yml` mob spawn caps and spawn intervals to prevent 700+ entity spawn storms
+/// (particularly in tall custom worlds) while keeping survival gameplay responsive.
+pub fn patch_bukkit_yaml(existing_yaml: &str) -> DomainResult<String> {
+    let mut root: Value = if existing_yaml.trim().is_empty() {
+        Value::Mapping(Mapping::new())
+    } else {
+        serde_yaml::from_str(existing_yaml)
+            .map_err(|e| DomainError::Config(format!("Invalid bukkit.yml: {e}")))?
+    };
+
+    let root_map = ensure_yaml_mapping(&mut root);
+    {
+        let limits = get_or_insert_mapping(root_map, "spawn-limits");
+        for (k, v) in [
+            ("monsters", 35),
+            ("animals", 8),
+            ("water-animals", 3),
+            ("water-ambient", 6),
+            ("water-underground-creature", 3),
+            ("axolotls", 3),
+            ("ambient", 1),
+        ] {
+            limits.insert(
+                Value::String(k.into()),
+                Value::Number(serde_yaml::Number::from(v)),
+            );
+        }
+    }
+    {
+        let ticks = get_or_insert_mapping(root_map, "ticks-per");
+        for (k, v) in [
+            ("animal-spawns", 400),
+            ("monster-spawns", 4),
+            ("water-spawns", 400),
+            ("water-ambient-spawns", 400),
+            ("water-underground-creature-spawns", 400),
+            ("axolotl-spawns", 400),
+            ("ambient-spawns", 400),
+        ] {
+            ticks.insert(
+                Value::String(k.into()),
+                Value::Number(serde_yaml::Number::from(v)),
+            );
+        }
+    }
+
+    serde_yaml::to_string(&root)
+        .map_err(|e| DomainError::Config(format!("Serialize bukkit.yml failed: {e}")))
 }
 
 /// Patches and writes only Geyser's `config.yml` with the provided `advertise-addresses` list.
@@ -712,7 +1053,7 @@ pub fn sync_geyser_config_with_advertise(
     Ok(())
 }
 
-/// Writes/synchronizes all managed config files (`server.properties`, Geyser, Floodgate, ViaVersion, ViaBackwards, Paper).
+/// Writes/synchronizes all managed config files (`server.properties`, Geyser, Floodgate, ViaVersion, ViaBackwards, Bukkit, Spigot, Paper).
 pub fn sync_all_server_configs(server: &ServerInstance, cpu_cores: usize) -> DomainResult<()> {
     let explicit_advertise = server
         .network
@@ -780,6 +1121,26 @@ pub fn sync_all_server_configs_with_advertise(
         std::fs::write(&vb_path, patched_vb)?;
     }
 
+    if server.engine.supports_plugins() {
+        let bukkit_path = dir.join("bukkit.yml");
+        let existing_bukkit = if bukkit_path.exists() {
+            std::fs::read_to_string(&bukkit_path).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let patched_bukkit = patch_bukkit_yaml(&existing_bukkit)?;
+        std::fs::write(&bukkit_path, patched_bukkit)?;
+
+        let spigot_path = dir.join("spigot.yml");
+        let existing_spigot = if spigot_path.exists() {
+            std::fs::read_to_string(&spigot_path).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let patched_spigot = patch_spigot_yaml(&existing_spigot)?;
+        std::fs::write(&spigot_path, patched_spigot)?;
+    }
+
     if matches!(
         server.engine,
         ServerEngine::Paper | ServerEngine::Purpur | ServerEngine::Folia
@@ -787,14 +1148,24 @@ pub fn sync_all_server_configs_with_advertise(
         let cfg_dir = dir.join("config");
         std::fs::create_dir_all(&cfg_dir)?;
 
+        let active_world_dir = dir.join(&server.active_world);
+        let world_max_height =
+            crate::infrastructure::crossplay::datapack_healer::detect_world_max_height(
+                &active_world_dir,
+            );
+
         let global_path = cfg_dir.join("paper-global.yml");
         let existing_global = if global_path.exists() {
             std::fs::read_to_string(&global_path)?
         } else {
             String::new()
         };
-        let patched_global =
-            patch_paper_global_yaml(&existing_global, &server.performance, cpu_cores)?;
+        let patched_global = patch_paper_global_yaml_for_height(
+            &existing_global,
+            &server.performance,
+            cpu_cores,
+            world_max_height,
+        )?;
         std::fs::write(&global_path, patched_global)?;
 
         let world_path = cfg_dir.join("paper-world-defaults.yml");

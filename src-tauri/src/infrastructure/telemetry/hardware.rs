@@ -1,16 +1,20 @@
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use sysinfo::{Components, Disks, Pid, ProcessesToUpdate, System};
 
 use crate::domain::telemetry::HostTelemetry;
 
+const DISK_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+const THERMAL_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Real-time host hardware telemetry collector (CPU, RAM, Disk, Thermal Sensors).
 pub struct HardwareMonitor {
     system: Mutex<System>,
-    disks: Mutex<Disks>,
-    components: Mutex<Components>,
+    disks: Mutex<(Disks, Instant)>,
+    components: Mutex<(Components, Instant)>,
 }
 
 impl Default for HardwareMonitor {
@@ -25,10 +29,11 @@ impl HardwareMonitor {
         system.refresh_all();
         let disks = Disks::new_with_refreshed_list();
         let components = Components::new_with_refreshed_list();
+        let now = Instant::now();
         Self {
             system: Mutex::new(system),
-            disks: Mutex::new(disks),
-            components: Mutex::new(components),
+            disks: Mutex::new((disks, now)),
+            components: Mutex::new((components, now)),
         }
     }
 
@@ -52,8 +57,12 @@ impl HardwareMonitor {
                 (0.0, 1, 0, 0)
             };
 
-        let (disk_free_gb, disk_total_gb) = if let Ok(mut disks) = self.disks.lock() {
-            disks.refresh(true);
+        let (disk_free_gb, disk_total_gb) = if let Ok(mut guard) = self.disks.lock() {
+            let (ref mut disks, ref mut last_refresh) = *guard;
+            if last_refresh.elapsed() >= DISK_REFRESH_INTERVAL {
+                disks.refresh(true);
+                *last_refresh = Instant::now();
+            }
             let best_disk = disks
                 .iter()
                 .filter(|d| data_path.starts_with(d.mount_point()))
@@ -71,8 +80,12 @@ impl HardwareMonitor {
             (0.0, 0.0)
         };
 
-        let cpu_temp_celsius = if let Ok(mut comps) = self.components.lock() {
-            comps.refresh(true);
+        let cpu_temp_celsius = if let Ok(mut guard) = self.components.lock() {
+            let (ref mut comps, ref mut last_refresh) = *guard;
+            if last_refresh.elapsed() >= THERMAL_REFRESH_INTERVAL {
+                comps.refresh(true);
+                *last_refresh = Instant::now();
+            }
             // Prefer CPU/Package/Core thermal labels, fallback to highest reasonable reading.
             let preferred = comps
                 .iter()
