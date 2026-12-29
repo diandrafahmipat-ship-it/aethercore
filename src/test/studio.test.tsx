@@ -248,7 +248,7 @@ describe('Minimalist UI components', () => {
     ];
 
     const full = formatDiagnosticLogReport(mockServer, logs, false);
-    expect(full).toContain('AetherCore v1.0.11 Diagnostic Log Report');
+    expect(full).toContain('AetherCore v1.0.12 Diagnostic Log Report');
     expect(full).toContain('paper 26.3');
     expect(full).toContain('[INFO] Done!');
     expect(full).toContain('[ERROR] Test error line');

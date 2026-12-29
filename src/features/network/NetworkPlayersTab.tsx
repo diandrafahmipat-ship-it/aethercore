@@ -384,16 +384,20 @@ export function NetworkPlayersTab({ server }: NetworkPlayersTabProps) {
                       <strong className="text-[#F3F4F6]">Bedrock CGNAT Booster</strong> di bawah — Java tetap 100% tanpa website &amp; super cepat!
                     </p>
                   </div>
-                  {advertisedEndpoints.length > 0 && (
+                  {(advertisedEndpoints.length > 0 || tunnel?.bedrockVerified) && (
                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-mono bg-emerald-500/12 text-emerald-400 border border-emerald-500/25">
                       <CheckCircle2 className="h-3 w-3" />
-                      Advertised: {advertisedEndpoints.join(', ')}
+                      {advertisedEndpoints.length > 0
+                        ? `Advertised: ${advertisedEndpoints.join(', ')}`
+                        : 'Warden NXS 4G/5G Verified ✓'}
                     </span>
                   )}
                 </div>
 
                 {/* Live NAT / Firewall warning callout */}
-                {tunnel?.bedrockNatWarning && advertisedEndpoints.length === 0 && (
+                {tunnel?.bedrockNatWarning &&
+                  advertisedEndpoints.length === 0 &&
+                  !tunnel?.bedrockVerified && (
                   <div className="rounded-lg border border-amber-500/25 bg-amber-500/[0.06] px-3 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                     <div className="flex items-start gap-2 min-w-0">
                       <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />

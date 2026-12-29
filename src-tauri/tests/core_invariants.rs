@@ -946,6 +946,7 @@ async fn autonomous_network_prioritizes_zero_relay_direct_public_ipv4_over_quic_
     use aethercore_lib::infrastructure::providers::http::HttpClient;
 
     let report = DirectNetworkReport {
+        local_lan_ip: Some(Ipv4Addr::new(192, 168, 1, 31)),
         stun_public_ip: Some(Ipv4Addr::new(36, 75, 43, 80)),
         router_wan_ip: Some(Ipv4Addr::new(36, 75, 43, 80)),
         global_ipv6: None,
@@ -956,6 +957,7 @@ async fn autonomous_network_prioritizes_zero_relay_direct_public_ipv4_over_quic_
         bedrock_tcp_mapped: true,
         webrtc_udp_mapped: true,
         is_cgnat: false,
+        stun_endpoint_independent: Some(true),
     };
 
     let http = HttpClient::new().unwrap();
@@ -967,14 +969,62 @@ async fn autonomous_network_prioritizes_zero_relay_direct_public_ipv4_over_quic_
         Some(report),
         vec!["36.75.43.80:19233".into()],
         |_| {},
+        |_, _| {},
     );
 
     let snap = handle.status.read().await.clone();
     assert!(snap.active);
+    assert_eq!(snap.lan_ip.as_deref(), Some("192.168.1.31"));
     assert_eq!(snap.java_endpoint.as_deref(), Some("36.75.43.80:25566"));
     assert_eq!(snap.direct_java_endpoint.as_deref(), Some("36.75.43.80:25566"));
+    assert!(snap.bedrock_verified);
     assert!(snap.relay_region.as_deref().unwrap_or("").contains("0 Relay"));
     handle.stop().await;
+
+    // Also verify Warden NXS verification clears any prior warning and protects against stale warnings
+    let cgnat_cone_report = DirectNetworkReport {
+        local_lan_ip: Some(Ipv4Addr::new(192, 168, 1, 31)),
+        stun_public_ip: Some(Ipv4Addr::new(36, 73, 32, 165)),
+        router_wan_ip: Some(Ipv4Addr::new(100, 64, 12, 5)),
+        global_ipv6: Some("2001:448a:40b0:6f01::1".parse().unwrap()),
+        nat_topology: NatTopology::CgnatConeP2p,
+        mapper_used: Some("UPnP IGD".into()),
+        java_tcp_mapped: true,
+        bedrock_udp_mapped: true,
+        bedrock_tcp_mapped: true,
+        webrtc_udp_mapped: true,
+        is_cgnat: true,
+        stun_endpoint_independent: Some(true),
+    };
+    let http2 = HttpClient::new().unwrap();
+    let handle2 = start_autonomous_network(
+        "srv-cone".into(),
+        http2,
+        25566,
+        Some(19133),
+        Some(cgnat_cone_report),
+        Vec::new(),
+        |_| {},
+        |_, _| {},
+    );
+    let snap2 = handle2.status.read().await.clone();
+    assert!(
+        snap2.bedrock_nat_warning.is_none(),
+        "Cone CGNAT + IPv6 must never show a premature yellow warning"
+    );
+    handle2.set_nethernet_verified("IPv4".into()).await;
+    handle2
+        .set_bedrock_nat_warning(Some("stale warning".into()))
+        .await;
+    let snap2_after = handle2.status.read().await.clone();
+    assert!(snap2_after.bedrock_verified);
+    assert!(snap2_after.bedrock_nat_warning.is_none());
+    assert!(snap2_after
+        .bedrock_transport
+        .as_deref()
+        .unwrap_or("")
+        .contains("Verified Global"));
+    handle2.stop().await;
 }
 
 #[test]
@@ -1160,6 +1210,7 @@ fn geyser_advertise_addresses_nat_policy_nxs_warning_and_bedrock_booster_selecto
 
     // 3. Non-CGNAT UPnP mapped WebRTC port advertises Public IPv4 + Global IPv6 cleanly
     let direct_rep = DirectNetworkReport {
+        local_lan_ip: Some(Ipv4Addr::new(192, 168, 1, 31)),
         stun_public_ip: Some(Ipv4Addr::new(36, 73, 32, 55)),
         router_wan_ip: Some(Ipv4Addr::new(36, 73, 32, 55)),
         global_ipv6: Some("2001:db8::1".parse::<Ipv6Addr>().unwrap()),
@@ -1170,6 +1221,7 @@ fn geyser_advertise_addresses_nat_policy_nxs_warning_and_bedrock_booster_selecto
         bedrock_tcp_mapped: true,
         webrtc_udp_mapped: true,
         is_cgnat: false,
+        stun_endpoint_independent: Some(true),
     };
     let direct_adv = build_geyser_advertise_addresses(Some(&direct_rep), 19232, None);
     assert_eq!(
@@ -1178,8 +1230,28 @@ fn geyser_advertise_addresses_nat_policy_nxs_warning_and_bedrock_booster_selecto
     );
     assert!(build_bedrock_nat_warning(&direct_rep, 19232, &direct_adv).is_none());
 
-    // 4. ISP CGNAT without relay keeps STUN open (empty advertise list) and warns about Door error
+    // 4a. Endpoint-Independent Cone CGNAT (e.g. IndiHome FiberHome) must NOT emit a premature yellow Door warning
+    let cone_cgnat_rep = DirectNetworkReport {
+        local_lan_ip: Some(Ipv4Addr::new(192, 168, 1, 31)),
+        stun_public_ip: Some(Ipv4Addr::new(36, 73, 32, 165)),
+        router_wan_ip: Some(Ipv4Addr::new(100, 64, 10, 2)),
+        global_ipv6: Some("2001:448a:40b0:6f01::1".parse::<Ipv6Addr>().unwrap()),
+        nat_topology: NatTopology::CgnatConeP2p,
+        mapper_used: Some("UPnP IGD".into()),
+        java_tcp_mapped: true,
+        bedrock_udp_mapped: true,
+        bedrock_tcp_mapped: true,
+        webrtc_udp_mapped: true,
+        is_cgnat: true,
+        stun_endpoint_independent: Some(true),
+    };
+    let cone_adv = build_geyser_advertise_addresses(Some(&cone_cgnat_rep), 19232, None);
+    assert!(cone_adv.is_empty());
+    assert!(build_bedrock_nat_warning(&cone_cgnat_rep, 19232, &cone_adv).is_none());
+
+    // 4b. Strict Symmetric CGNAT without IPv6/relay keeps STUN open and warns about Door error
     let cgnat_rep = DirectNetworkReport {
+        local_lan_ip: Some(Ipv4Addr::new(192, 168, 1, 31)),
         stun_public_ip: Some(Ipv4Addr::new(36, 73, 32, 55)),
         router_wan_ip: Some(Ipv4Addr::new(100, 64, 10, 2)),
         global_ipv6: None,
@@ -1190,13 +1262,14 @@ fn geyser_advertise_addresses_nat_policy_nxs_warning_and_bedrock_booster_selecto
         bedrock_tcp_mapped: true,
         webrtc_udp_mapped: true,
         is_cgnat: true,
+        stun_endpoint_independent: Some(false),
     };
     let cgnat_adv = build_geyser_advertise_addresses(Some(&cgnat_rep), 19232, None);
     assert!(cgnat_adv.is_empty());
     let warn = build_bedrock_nat_warning(&cgnat_rep, 19232, &cgnat_adv).unwrap();
     assert!(warn.contains("CGNAT") && warn.contains("Door"));
 
-    // 5. Explicit Bedrock UDP Booster endpoint overrides CGNAT & clears Door warning
+    // 5. Explicit Bedrock UDP Booster endpoint overrides Strict Symmetric CGNAT & clears Door warning
     let relay_adv = build_geyser_advertise_addresses(
         Some(&cgnat_rep),
         19232,
@@ -1205,7 +1278,7 @@ fn geyser_advertise_addresses_nat_policy_nxs_warning_and_bedrock_booster_selecto
     assert_eq!(relay_adv, vec!["147.185.221.25:51234".to_string()]);
     assert!(build_bedrock_nat_warning(&cgnat_rep, 19232, &relay_adv).is_none());
 
-    // 6. Real Warden NXS assisted connection check failure log parses cleanly
+    // 6. Real Warden NXS assisted connection check failure & success logs parse cleanly
     let nxs_warn_line = "[12:51:19 WARN]: [Geyser-Spigot] NXS: IPv4 assisted connection check from vin1 failed. Some players may still be able to connect. Check UDP port 23363 in your firewall.";
     assert_eq!(
         parse_log_signal(nxs_warn_line, ".", 3000),
@@ -1214,6 +1287,24 @@ fn geyser_advertise_addresses_nat_policy_nxs_warning_and_bedrock_booster_selecto
             port: Some(23363),
         })
     );
+    let nxs_ok_v4 = "[16:21:58 INFO]: [Geyser-Spigot] NXS: IPv4 is available for player connections.";
+    assert_eq!(
+        parse_log_signal(nxs_ok_v4, ".", 3000),
+        Some(ParsedLogSignal::NetherNetCheckVerified {
+            protocol: "IPv4".into(),
+        })
+    );
+    let nxs_ok_v6 = "[16:21:58 INFO]: [Geyser-Spigot] NXS: IPv6 is available for player connections.";
+    assert_eq!(
+        parse_log_signal(nxs_ok_v6, ".", 3000),
+        Some(ParsedLogSignal::NetherNetCheckVerified {
+            protocol: "IPv6".into(),
+        })
+    );
+
+    // 6b. Zero-traffic NetworkFingerprint capture works safely
+    let fp = aethercore_lib::infrastructure::networking::nat::NetworkFingerprint::capture();
+    assert!(!fp.describe().is_empty());
 
     // 7. Hybrid Bedrock UDP Booster prefers exact `:19232` tunnel over Java `:25565` tunnel
     let lifecycle_json = serde_json::json!({

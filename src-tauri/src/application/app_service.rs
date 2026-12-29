@@ -72,7 +72,9 @@ use crate::infrastructure::networking::port_check::{
     check_ports_and_latency, find_free_tcp_port, find_free_udp_port, is_tcp_port_free,
     is_udp_port_free, suggest_conflict_free_ports, PortCheckReport, SuggestedPorts,
 };
-use crate::infrastructure::networking::upnp::{compute_webrtc_port, unmap_upnp_ports};
+use crate::infrastructure::networking::upnp::{
+    compute_webrtc_port, detect_local_ipv4, unmap_upnp_ports,
+};
 use crate::infrastructure::process::anti_sleep::AntiSleepController;
 use crate::infrastructure::process::jvm_flags::build_jvm_flags;
 use crate::infrastructure::process::jvm_provisioner::{
@@ -126,11 +128,11 @@ pub struct AppService {
     pub events: Arc<dyn EventSink>,
 
     running: Arc<RwLock<HashMap<String, Arc<RunningServerHandle>>>>,
-    autonomous_tunnels: RwLock<HashMap<String, Arc<AutonomousNetworkHandle>>>,
+    autonomous_tunnels: Arc<RwLock<HashMap<String, Arc<AutonomousNetworkHandle>>>>,
     tunnels: RwLock<HashMap<String, Arc<PlayitHandle>>>,
     bedrock_relays: RwLock<HashMap<String, Arc<PlayitHandle>>>,
     tunnel_snapshots: Arc<RwLock<HashMap<String, TunnelStatus>>>,
-    nxs_warning_logged: Mutex<HashSet<String>>,
+    nxs_warning_logged: Arc<Mutex<HashSet<String>>>,
     watchdog_restarts: Mutex<HashMap<String, u32>>,
     last_backup_at: Mutex<HashMap<String, Instant>>,
     last_scheduled_restart_day: Mutex<HashMap<String, String>>,
@@ -317,15 +319,76 @@ impl RunnerObserver for ServiceRunnerObserver {
                 "Uji koneksi Bedrock Warden ({region}) gagal menjangkau {port_desc} dari internet (ISP CGNAT / port tertutup). Pemain 1 Wi-Fi lancar, namun HP data seluler 4G/5G dapat terkena error 'Door (InitialConnection-83)'. Buka tab Network untuk aktifkan 1-Klik Bedrock CGNAT Booster atau UPnP/IPv6 router."
             );
 
+            let already_verified = if let Some(auto_handle) =
+                svc.autonomous_tunnels.read().await.get(&sid).cloned()
+            {
+                let st = auto_handle.status.read().await;
+                let verified = st.bedrock_verified || !st.bedrock_advertised_endpoints.is_empty();
+                drop(st);
+                if !verified {
+                    auto_handle
+                        .set_bedrock_nat_warning(Some(warning_msg.clone()))
+                        .await;
+                }
+                verified
+            } else {
+                let (updated, verified) = {
+                    let mut snaps = svc.tunnel_snapshots.write().await;
+                    if let Some(snap) = snaps.get_mut(&sid) {
+                        let v = snap.bedrock_verified
+                            || !snap.bedrock_advertised_endpoints.is_empty();
+                        if !v {
+                            snap.bedrock_nat_warning = Some(warning_msg.clone());
+                            (Some(snap.clone()), false)
+                        } else {
+                            (None, true)
+                        }
+                    } else {
+                        (None, false)
+                    }
+                };
+                if let Some(snap) = updated {
+                    svc.events.emit_tunnel_status(snap);
+                }
+                verified
+            };
+
+            if !already_verified {
+                let should_log = svc.nxs_warning_logged.lock().await.insert(sid.clone());
+                if should_log {
+                    let line = svc
+                        .logs
+                        .push(
+                            &sid,
+                            LogLevel::Warn,
+                            format!("[AetherNet Bedrock Diagnostik] {warning_msg}"),
+                        )
+                        .await;
+                    svc.events.emit_console_log(line);
+                }
+            }
+        });
+    }
+
+    fn on_nethernet_verified(&self, server_id: &str, protocol: String) {
+        let Some(svc) = self.service.upgrade() else {
+            return;
+        };
+        let sid = server_id.to_string();
+        tokio::spawn(async move {
             if let Some(auto_handle) = svc.autonomous_tunnels.read().await.get(&sid).cloned() {
-                auto_handle
-                    .set_bedrock_nat_warning(Some(warning_msg.clone()))
-                    .await;
+                auto_handle.set_nethernet_verified(protocol.clone()).await;
             } else {
                 let updated = {
                     let mut snaps = svc.tunnel_snapshots.write().await;
                     if let Some(snap) = snaps.get_mut(&sid) {
-                        snap.bedrock_nat_warning = Some(warning_msg.clone());
+                        snap.bedrock_verified = true;
+                        snap.bedrock_nat_warning = None;
+                        if snap.bedrock_advertised_endpoints.is_empty() {
+                            snap.bedrock_transport = Some(format!(
+                                "NetherNet Verified Global ({protocol} P2P ✓)"
+                            ));
+                        }
                         Some(snap.clone())
                     } else {
                         None
@@ -336,18 +399,17 @@ impl RunnerObserver for ServiceRunnerObserver {
                 }
             }
 
-            let should_log = svc.nxs_warning_logged.lock().await.insert(sid.clone());
-            if should_log {
-                let line = svc
-                    .logs
-                    .push(
-                        &sid,
-                        LogLevel::Warn,
-                        format!("[AetherNet Bedrock Diagnostik] {warning_msg}"),
-                    )
-                    .await;
-                svc.events.emit_console_log(line);
-            }
+            let line = svc
+                .logs
+                .push(
+                    &sid,
+                    LogLevel::System,
+                    format!(
+                        "[AetherNet Bedrock Verified ✓] Warden mengonfirmasi jalur {protocol} terbuka untuk pemain global & data seluler 4G/5G!"
+                    ),
+                )
+                .await;
+            svc.events.emit_console_log(line);
         });
     }
 
@@ -454,11 +516,11 @@ impl AppService {
             logs,
             events,
             running: Arc::new(RwLock::new(HashMap::new())),
-            autonomous_tunnels: RwLock::new(HashMap::new()),
+            autonomous_tunnels: Arc::new(RwLock::new(HashMap::new())),
             tunnels: RwLock::new(HashMap::new()),
             bedrock_relays: RwLock::new(HashMap::new()),
             tunnel_snapshots: Arc::new(RwLock::new(HashMap::new())),
-            nxs_warning_logged: Mutex::new(HashSet::new()),
+            nxs_warning_logged: Arc::new(Mutex::new(HashSet::new())),
             watchdog_restarts: Mutex::new(HashMap::new()),
             last_backup_at: Mutex::new(HashMap::new()),
             last_scheduled_restart_day: Mutex::new(HashMap::new()),
@@ -2196,7 +2258,7 @@ impl AppService {
             ipv6_str,
             adv_str,
         );
-        let level = if report.is_cgnat && advertised.is_empty() {
+        let level = if build_bedrock_nat_warning(report, webrtc_port, advertised).is_some() {
             LogLevel::Warn
         } else {
             LogLevel::System
@@ -2399,8 +2461,15 @@ impl AppService {
                 let events_c = Arc::clone(&self.events);
                 let snapshots_c = Arc::clone(&self.tunnel_snapshots);
                 let logs_c = Arc::clone(&self.logs);
+                let repo_net = Arc::clone(&self.repo);
+                let running_net = Arc::clone(&self.running);
+                let auto_net = Arc::clone(&self.autonomous_tunnels);
+                let nxs_warn_net = Arc::clone(&self.nxs_warning_logged);
+                let events_net = Arc::clone(&self.events);
+                let logs_net = Arc::clone(&self.logs);
                 let sid_c = server.id.clone();
                 let sid_cb = server.id.clone();
+                let sid_net = server.id.clone();
                 let announced = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let announced_c = Arc::clone(&announced);
 
@@ -2443,6 +2512,89 @@ impl AppService {
                                     )
                                     .await;
                                 events.emit_console_log(line);
+                            }
+                        });
+                    },
+                    move |fresh_report, reason| {
+                        let repo = Arc::clone(&repo_net);
+                        let running = Arc::clone(&running_net);
+                        let auto_map = Arc::clone(&auto_net);
+                        let nxs_warn = Arc::clone(&nxs_warn_net);
+                        let events = Arc::clone(&events_net);
+                        let logs = Arc::clone(&logs_net);
+                        let sid = sid_net.clone();
+                        tokio::spawn(async move {
+                            nxs_warn.lock().await.remove(&sid);
+                            let Ok(Some(srv)) = repo.get_server(&sid) else {
+                                return;
+                            };
+                            let webrtc_port = compute_webrtc_port(srv.crossplay.bedrock_port);
+                            let explicit_relay = match srv.network.bedrock_relay_mode {
+                                BedrockRelayMode::AutoP2p => None,
+                                BedrockRelayMode::PlayitUdpHybrid | BedrockRelayMode::CustomUdp => {
+                                    match srv
+                                        .network
+                                        .bedrock_relay_endpoint
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        Some(raw) => Some(resolve_advertise_endpoint(raw).await),
+                                        None => None,
+                                    }
+                                }
+                            };
+                            let advertised = build_geyser_advertise_addresses(
+                                Some(&fresh_report),
+                                webrtc_port,
+                                explicit_relay.as_deref(),
+                            );
+
+                            if !advertised.is_empty() {
+                                if let Some(h) = auto_map.read().await.get(&sid).cloned() {
+                                    let label = format!(
+                                        "NetherNet 4G/5G Ready (UDP -> {})",
+                                        advertised.join(", ")
+                                    );
+                                    h.set_bedrock_advertised_endpoints(
+                                        advertised.clone(),
+                                        Some(label),
+                                    )
+                                    .await;
+                                }
+                            }
+
+                            let pub_ip = fresh_report
+                                .stun_public_ip
+                                .or(fresh_report.router_wan_ip)
+                                .map(|ip| ip.to_string())
+                                .unwrap_or_else(|| "belum terdeteksi".into());
+                            let ipv6_str = fresh_report
+                                .global_ipv6
+                                .map(|ip| ip.to_string())
+                                .unwrap_or_else(|| "tidak aktif".into());
+                            let mapper = fresh_report
+                                .mapper_used
+                                .as_deref()
+                                .unwrap_or("STUN Auto");
+                            let line = logs
+                                .push(
+                                    &sid,
+                                    LogLevel::System,
+                                    format!(
+                                        "[AetherNet Auto-Sync] {reason} — diperbarui otomatis! Topologi: {} | IPv4: {pub_ip} | IPv6: {ipv6_str} | {mapper} (UDP {webrtc_port}: {})",
+                                        fresh_report.nat_topology.display_label(),
+                                        if fresh_report.webrtc_udp_mapped { "Mapped ✓" } else { "STUN P2P" }
+                                    ),
+                                )
+                                .await;
+                            events.emit_console_log(line);
+
+                            if srv.crossplay.enabled && srv.crossplay.install_geyser {
+                                let _ = sync_geyser_config_with_advertise(&srv, &advertised);
+                                if let Some(proc_handle) = running.read().await.get(&sid).cloned() {
+                                    let _ = proc_handle.send_command("geyser reload").await;
+                                }
                             }
                         });
                     },
@@ -2680,9 +2832,14 @@ impl AppService {
                     direct_bedrock_host: pub_ip,
                     direct_bedrock_port: bedrock,
                     bedrock_nat_warning: nat_warn,
+                    bedrock_verified: !advertised.is_empty(),
                     bedrock_advertised_endpoints: advertised,
                     bedrock_webrtc_port: Some(webrtc_port),
                     firewall_warning: fw_warn,
+                    lan_ip: report
+                        .local_lan_ip
+                        .or_else(|| detect_local_ipv4().ok())
+                        .map(|ip| ip.to_string()),
                 };
                 self.tunnel_snapshots
                     .write()
@@ -2735,9 +2892,11 @@ impl AppService {
                     direct_bedrock_host: None,
                     direct_bedrock_port: None,
                     bedrock_nat_warning: None,
+                    bedrock_verified: !initial_advertised.is_empty(),
                     bedrock_advertised_endpoints: initial_advertised,
                     bedrock_webrtc_port: Some(webrtc_port),
                     firewall_warning: None,
+                    lan_ip: detect_local_ipv4().ok().map(|ip| ip.to_string()),
                 };
                 self.tunnel_snapshots
                     .write()
@@ -2767,15 +2926,14 @@ impl AppService {
             explicit_relay.as_deref(),
         );
 
+        self.nxs_warning_logged.lock().await.remove(server_id);
         self.emit_nat_diagnostic_logs(server_id, &report, webrtc_port, &advertised)
             .await;
 
         if server.crossplay.enabled && server.crossplay.install_geyser {
             let _ = sync_geyser_config_with_advertise(&server, &advertised);
-            if !advertised.is_empty() {
-                if let Some(handle) = self.running.read().await.get(server_id).cloned() {
-                    let _ = handle.send_command("geyser reload").await;
-                }
+            if let Some(handle) = self.running.read().await.get(server_id).cloned() {
+                let _ = handle.send_command("geyser reload").await;
             }
         }
 
@@ -2792,6 +2950,10 @@ impl AppService {
             .cloned()
             .unwrap_or_else(|| build_idle_tunnel_status(&server));
         let pub_ip = report.stun_public_ip.or(report.router_wan_ip);
+        snap.lan_ip = report
+            .local_lan_ip
+            .or_else(|| detect_local_ipv4().ok())
+            .map(|ip| ip.to_string());
         snap.public_ip = pub_ip.map(|ip| ip.to_string());
         snap.nat_type = Some(report.nat_topology.display_label().to_string());
         snap.upnp_mapped =
@@ -2802,7 +2964,14 @@ impl AppService {
         snap.bedrock_webrtc_port = Some(webrtc_port);
         snap.firewall_warning = detect_local_firewall_warning(webrtc_port);
         snap.bedrock_advertised_endpoints = advertised.clone();
-        snap.bedrock_nat_warning = build_bedrock_nat_warning(&report, webrtc_port, &advertised);
+        if !advertised.is_empty() {
+            snap.bedrock_verified = true;
+            snap.bedrock_nat_warning = None;
+        } else if !snap.bedrock_verified {
+            snap.bedrock_nat_warning = build_bedrock_nat_warning(&report, webrtc_port, &advertised);
+        } else {
+            snap.bedrock_nat_warning = None;
+        }
 
         self.tunnel_snapshots
             .write()
@@ -4185,6 +4354,8 @@ fn build_idle_tunnel_status(server: &ServerInstance) -> TunnelStatus {
         .map(|s| vec![s.to_string()])
         .unwrap_or_default();
     let fw_warn = detect_local_firewall_warning(webrtc_port);
+    let lan_ip = detect_local_ipv4().ok().map(|ip| ip.to_string());
+    let has_adv = !advertised.is_empty();
 
     match server.network.mode {
         NetworkMode::AetherDirect => TunnelStatus {
@@ -4216,6 +4387,8 @@ fn build_idle_tunnel_status(server: &ServerInstance) -> TunnelStatus {
             bedrock_advertised_endpoints: advertised,
             bedrock_webrtc_port: Some(webrtc_port),
             firewall_warning: fw_warn,
+            lan_ip,
+            bedrock_verified: has_adv,
         },
         NetworkMode::PlayitTunnel => TunnelStatus {
             server_id: server.id.clone(),
@@ -4240,6 +4413,8 @@ fn build_idle_tunnel_status(server: &ServerInstance) -> TunnelStatus {
             bedrock_advertised_endpoints: advertised,
             bedrock_webrtc_port: Some(webrtc_port),
             firewall_warning: None,
+            lan_ip,
+            bedrock_verified: has_adv,
         },
         NetworkMode::DirectUpnp => TunnelStatus {
             server_id: server.id.clone(),
@@ -4264,6 +4439,8 @@ fn build_idle_tunnel_status(server: &ServerInstance) -> TunnelStatus {
             bedrock_advertised_endpoints: advertised,
             bedrock_webrtc_port: Some(webrtc_port),
             firewall_warning: fw_warn,
+            lan_ip,
+            bedrock_verified: has_adv,
         },
         NetworkMode::CustomRelay => {
             let host = server
@@ -4305,6 +4482,8 @@ fn build_idle_tunnel_status(server: &ServerInstance) -> TunnelStatus {
                 bedrock_advertised_endpoints: advertised,
                 bedrock_webrtc_port: Some(webrtc_port),
                 firewall_warning: None,
+                lan_ip,
+                bedrock_verified: has_adv,
             }
         }
     }

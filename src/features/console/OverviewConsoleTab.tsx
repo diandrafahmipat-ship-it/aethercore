@@ -58,21 +58,28 @@ export function OverviewConsoleTab({ server }: OverviewConsoleTabProps) {
   const [historyIdx, setHistoryIdx] = useState(-1);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [chunkyRadius, setChunkyRadius] = useState(3000);
-  const [lanIp, setLanIp] = useState<string | null>(null);
+  const [polledLanIp, setPolledLanIp] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let active = true;
-    api
-      .suggestFreePorts(server.instance.network.javaPort, server.instance.crossplay.bedrockPort)
-      .then((res) => {
-        if (active) setLanIp(res.lanIp);
-      })
-      .catch(() => {});
+    const refreshLan = () => {
+      api
+        .suggestFreePorts(server.instance.network.javaPort, server.instance.crossplay.bedrockPort)
+        .then((res) => {
+          if (active) setPolledLanIp(res.lanIp);
+        })
+        .catch(() => {});
+    };
+    refreshLan();
+    window.addEventListener('online', refreshLan);
     return () => {
       active = false;
+      window.removeEventListener('online', refreshLan);
     };
   }, [server.instance.network.javaPort, server.instance.crossplay.bedrockPort]);
+
+  const lanIp = tunnel?.lanIp ?? polledLanIp;
 
   const filteredLogs = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -107,7 +114,7 @@ export function OverviewConsoleTab({ server }: OverviewConsoleTabProps) {
   const isHybridBooster =
     isAutonomousMode && server.instance.network.bedrockRelayMode === 'playit-udp-hybrid';
   const advertisedEndpoints = tunnel?.bedrockAdvertisedEndpoints ?? [];
-  const hasBedrock4gReady = advertisedEndpoints.length > 0;
+  const hasBedrock4gReady = advertisedEndpoints.length > 0 || Boolean(tunnel?.bedrockVerified);
   const webrtcPort =
     tunnel?.bedrockWebrtcPort ??
     (server.instance.crossplay.bedrockPort <= 65435
@@ -287,7 +294,15 @@ export function OverviewConsoleTab({ server }: OverviewConsoleTabProps) {
               )}
               {server.instance.crossplay.enabled && hasBedrock4gReady && (
                 <span className="px-2 py-0.5 rounded text-[10.5px] font-mono bg-emerald-500/12 text-emerald-400 border border-emerald-500/25">
-                  Bedrock 4G/5G Ready ✓
+                  Bedrock 4G/5G Verified ✓
+                </span>
+              )}
+              {isAutonomousMode && tunnel?.active && (
+                <span
+                  className="px-2 py-0.5 rounded text-[10.5px] font-mono bg-emerald-500/[0.06] text-emerald-300/90 border border-emerald-500/15"
+                  title="Otomatis mendeteksi perubahan Wi-Fi/Router, menyinkronkan ulang UPnP, IPv4/IPv6, QUIC, dan Geyser secara real-time"
+                >
+                  Auto-Sync Wi-Fi ✓
                 </span>
               )}
               {tunnel?.natType && (
@@ -304,11 +319,11 @@ export function OverviewConsoleTab({ server }: OverviewConsoleTabProps) {
                 ? isAutonomousMode
                   ? tunnel?.directJavaEndpoint && javaEndpoint === tunnel.directJavaEndpoint
                     ? hasBedrock4gReady
-                      ? `Mode 0-Relay Direct IPv4 aktif — tanpa website & tanpa relay perantara! Bedrock siap 4G/5G (${advertisedEndpoints[0]}). Untuk main di laptop/Wi-Fi ini, pakai tombol 0–1ms di bawah agar bebas hairpin lag.`
+                      ? `Mode 0-Relay Direct IPv4 aktif — tanpa website & tanpa relay perantara! Bedrock terverifikasi 4G/5G${advertisedEndpoints[0] ? ` (${advertisedEndpoints[0]})` : ' (Warden NXS ✓)'}. Untuk main di laptop/Wi-Fi ini, pakai tombol 0–1ms di bawah agar bebas hairpin lag.`
                       : 'Mode 0-Relay Direct IPv4 aktif untuk Java/TLauncher/Rust; Bedrock via NetherNet Direct WebRTC P2P.'
                     : hasBedrock4gReady
-                      ? `Java berjalan via AetherNet BBR QUIC anti-bufferbloat; Bedrock aktif dengan jalur UDP terverifikasi (${advertisedEndpoints[0]}) — aman dari error Door di 4G/5G.`
-                      : '100% Mandiri tanpa website/login — teman dari luar Wi-Fi & luar negeri bisa langsung masuk. Bedrock berjalan via NetherNet WebRTC P2P.'
+                      ? `Java berjalan via AetherNet BBR QUIC anti-bufferbloat; Bedrock terverifikasi aktif untuk lintas jaringan & 4G/5G${advertisedEndpoints[0] ? ` (${advertisedEndpoints[0]})` : ' via Warden NXS P2P ✓'}. Auto-Sync Wi-Fi aktif.`
+                      : '100% Mandiri tanpa website/login — teman dari luar Wi-Fi & luar negeri bisa langsung masuk. Bedrock berjalan via NetherNet WebRTC P2P & Auto-Sync Wi-Fi aktif.'
                   : 'Alamat publik siap dibagikan ke teman lintas wilayah — tanpa VPN/Hamachi di HP maupun PC.'
                 : isLegacyPlayit && tunnel?.claimUrl
                   ? `Klik Claim Link di bawah untuk menghubungkan Playit.gg, atau pindah ke mode AetherNet Mandiri (tanpa website) di tab Network.`

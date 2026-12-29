@@ -426,6 +426,8 @@ export interface TunnelStatus {
   bedrockAdvertisedEndpoints?: string[];
   bedrockWebrtcPort?: number | null;
   firewallWarning?: string | null;
+  lanIp?: string | null;
+  bedrockVerified?: boolean;
 }
 
 export interface PortCheckReport {

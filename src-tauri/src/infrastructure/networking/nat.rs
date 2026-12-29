@@ -24,6 +24,7 @@ const NAT_PMP_OP_MAP_TCP: u8 = 2;
 pub enum NatTopology {
     DirectPublic,
     EndpointIndependentCone,
+    CgnatConeP2p,
     SymmetricOrCgnat,
     Unknown,
 }
@@ -33,9 +34,49 @@ impl NatTopology {
         match self {
             Self::DirectPublic => "Public Direct IPv4 (0 Relay)",
             Self::EndpointIndependentCone => "Cone NAT (WebRTC P2P Ready)",
-            Self::SymmetricOrCgnat => "ISP CGNAT / Symmetric NAT",
+            Self::CgnatConeP2p => "Cone CGNAT · P2P Ready",
+            Self::SymmetricOrCgnat => "Strict Symmetric CGNAT",
             Self::Unknown => "NAT Terdeteksi Otomatis",
         }
+    }
+}
+
+/// Zero-traffic OS routing-table snapshot used to detect Wi-Fi off/on, SSID switch,
+/// DHCP LAN IP reassignment, gateway change, or ISP IPv6 prefix rotation within seconds.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NetworkFingerprint {
+    pub local_ipv4: Option<Ipv4Addr>,
+    pub gateway_ipv4: Option<Ipv4Addr>,
+    pub global_ipv6: Option<Ipv6Addr>,
+}
+
+impl NetworkFingerprint {
+    pub fn capture() -> Self {
+        Self {
+            local_ipv4: detect_local_ipv4().ok(),
+            gateway_ipv4: detect_default_gateway_ipv4(),
+            global_ipv6: detect_global_ipv6(),
+        }
+    }
+
+    pub fn is_online(&self) -> bool {
+        self.local_ipv4.is_some() || self.global_ipv6.is_some()
+    }
+
+    pub fn describe(&self) -> String {
+        let lan = self
+            .local_ipv4
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "offline".into());
+        let gw = self
+            .gateway_ipv4
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "-".into());
+        let v6 = self
+            .global_ipv6
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "tidak aktif".into());
+        format!("LAN {lan} (GW {gw}) · IPv6 {v6}")
     }
 }
 
@@ -59,6 +100,7 @@ pub struct NatPmpLeaseResult {
 
 #[derive(Debug, Clone)]
 pub struct DirectNetworkReport {
+    pub local_lan_ip: Option<Ipv4Addr>,
     pub stun_public_ip: Option<Ipv4Addr>,
     pub router_wan_ip: Option<Ipv4Addr>,
     pub global_ipv6: Option<Ipv6Addr>,
@@ -69,6 +111,7 @@ pub struct DirectNetworkReport {
     pub bedrock_tcp_mapped: bool,
     pub webrtc_udp_mapped: bool,
     pub is_cgnat: bool,
+    pub stun_endpoint_independent: Option<bool>,
 }
 
 /// Returns true if an IPv4 address is RFC 1918 private, RFC 6598 CGNAT (`100.64.0.0/10`),
@@ -170,33 +213,39 @@ pub fn parse_stun_binding_response(packet: &[u8], expected_tx_id: &[u8; 12]) -> 
     fallback_mapped
 }
 
-/// Sends an RFC 5389 STUN Binding Request on `socket` to `server` and awaits the mapped address.
+/// Sends an RFC 5389 STUN Binding Request on `socket` to `server` (up to 2 fast tries
+/// to tolerate single-packet Wi-Fi loss) and awaits the mapped address.
 async fn stun_query_one(socket: &TokioUdpSocket, server: &str) -> Option<SocketAddrV4> {
     let addrs = tokio::net::lookup_host(server).await.ok()?;
     let target = addrs.into_iter().find(|a| a.is_ipv4())?;
 
-    let mut tx_id = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut tx_id);
-    let req = build_stun_binding_request(tx_id);
-
-    socket.send_to(&req, target).await.ok()?;
-
     let mut recv_buf = [0u8; 512];
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
+    for _attempt in 0..2 {
+        let mut tx_id = [0u8; 12];
+        rand::thread_rng().fill_bytes(&mut tx_id);
+        let req = build_stun_binding_request(tx_id);
+
+        if socket.send_to(&req, target).await.is_err() {
             return None;
         }
-        match tokio::time::timeout(remaining, socket.recv_from(&mut recv_buf)).await {
-            Ok(Ok((n, _from))) => {
-                if let Some(mapped) = parse_stun_binding_response(&recv_buf[..n], &tx_id) {
-                    return Some(mapped);
-                }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(950);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
             }
-            _ => return None,
+            match tokio::time::timeout(remaining, socket.recv_from(&mut recv_buf)).await {
+                Ok(Ok((n, _from))) => {
+                    if let Some(mapped) = parse_stun_binding_response(&recv_buf[..n], &tx_id) {
+                        return Some(mapped);
+                    }
+                }
+                _ => break,
+            }
         }
     }
+    None
 }
 
 /// Runs a dual-server RFC 5389 STUN probe from a single local UDP socket (zero website dependency)
@@ -205,7 +254,10 @@ async fn stun_query_one(socket: &TokioUdpSocket, server: &str) -> Option<SocketA
 pub async fn probe_stun_nat() -> Option<StunObservation> {
     let socket = TokioUdpSocket::bind("0.0.0.0:0").await.ok()?;
     let first = stun_query_one(&socket, "stun.cloudflare.com:3478").await;
-    let second = stun_query_one(&socket, "stun.l.google.com:19302").await;
+    let second = match stun_query_one(&socket, "stun.l.google.com:19302").await {
+        Some(res) => Some(res),
+        None => stun_query_one(&socket, "stun1.l.google.com:19302").await,
+    };
 
     match (first, second) {
         (Some(a), Some(b)) => Some(StunObservation {
@@ -222,6 +274,18 @@ pub async fn probe_stun_nat() -> Option<StunObservation> {
         }),
         (None, None) => None,
     }
+}
+
+/// Lightweight 20-byte single-STUN public IPv4 check used by the background Wi-Fi watcher
+/// to detect ISP WAN IPv4 rotation even when the laptop stays on the same Wi-Fi router.
+pub async fn probe_quick_public_ipv4() -> Option<Ipv4Addr> {
+    let socket = TokioUdpSocket::bind("0.0.0.0:0").await.ok()?;
+    if let Some(mapped) = stun_query_one(&socket, "stun.cloudflare.com:3478").await {
+        return Some(*mapped.ip());
+    }
+    stun_query_one(&socket, "stun.l.google.com:19302")
+        .await
+        .map(|mapped| *mapped.ip())
 }
 
 /// Detects the default IPv4 gateway address (Linux reads `/proc/net/route`, other platforms infer LAN `.1`).
@@ -383,6 +447,7 @@ pub async fn discover_and_map_direct(
     java_port: u16,
     bedrock_port: Option<u16>,
 ) -> DirectNetworkReport {
+    let local_lan_ip = detect_local_ipv4().ok();
     let global_ipv6 = detect_global_ipv6();
 
     let (stun_obs, upnp_res) = tokio::join!(
@@ -391,8 +456,10 @@ pub async fn discover_and_map_direct(
     );
 
     let stun_public_ip = stun_obs.as_ref().map(|s| s.external_ip);
+    let stun_endpoint_independent = stun_obs.as_ref().map(|s| s.endpoint_independent);
 
     let (
+        upnp_lan_ip,
         router_wan_ip,
         mapper_used,
         java_tcp_mapped,
@@ -401,7 +468,12 @@ pub async fn discover_and_map_direct(
         webrtc_udp_mapped,
     ) = match upnp_res {
         Ok(lease) if lease.java_tcp_mapped || lease.bedrock_udp_mapped => (
-            lease.external_ip.parse::<Ipv4Addr>().ok(),
+            Some(lease.local_ip),
+            lease
+                .external_ip
+                .parse::<Ipv4Addr>()
+                .ok()
+                .filter(|ip| !ip.is_unspecified()),
             Some("UPnP IGD".to_string()),
             lease.java_tcp_mapped,
             lease.bedrock_udp_mapped,
@@ -410,14 +482,15 @@ pub async fn discover_and_map_direct(
         ),
         _ => match map_nat_pmp_ports(java_port, bedrock_port).await {
             Some(pmp) if pmp.java_tcp_mapped || pmp.bedrock_udp_mapped => (
-                Some(pmp.external_ip),
+                None,
+                Some(pmp.external_ip).filter(|ip| !ip.is_unspecified()),
                 Some("NAT-PMP".to_string()),
                 pmp.java_tcp_mapped,
                 pmp.bedrock_udp_mapped,
                 pmp.bedrock_tcp_mapped,
                 pmp.webrtc_udp_mapped,
             ),
-            _ => (None, None, false, false, false, false),
+            _ => (None, None, None, false, false, false, false),
         },
     };
 
@@ -431,18 +504,23 @@ pub async fn discover_and_map_direct(
     let nat_topology = if java_tcp_mapped && !is_cgnat && router_wan_ip.is_some() {
         NatTopology::DirectPublic
     } else if is_cgnat {
-        NatTopology::SymmetricOrCgnat
-    } else if let Some(obs) = stun_obs {
-        if obs.endpoint_independent {
-            NatTopology::EndpointIndependentCone
+        // Endpoint-Independent Cone CGNAT (same external port across STUN servers, e.g. IndiHome FiberHome)
+        // supports WebRTC STUN hole-punching & Warden NXS assisted joins cleanly — never mislabel as Symmetric NAT!
+        if stun_endpoint_independent == Some(true) {
+            NatTopology::CgnatConeP2p
         } else {
             NatTopology::SymmetricOrCgnat
         }
+    } else if stun_endpoint_independent == Some(true) {
+        NatTopology::EndpointIndependentCone
+    } else if stun_endpoint_independent == Some(false) {
+        NatTopology::SymmetricOrCgnat
     } else {
         NatTopology::Unknown
     };
 
     DirectNetworkReport {
+        local_lan_ip: upnp_lan_ip.or(local_lan_ip),
         stun_public_ip,
         router_wan_ip,
         global_ipv6,
@@ -453,6 +531,7 @@ pub async fn discover_and_map_direct(
         bedrock_tcp_mapped,
         webrtc_udp_mapped,
         is_cgnat,
+        stun_endpoint_independent,
     }
 }
 
@@ -565,8 +644,14 @@ pub fn detect_local_firewall_warning(webrtc_port: u16) -> Option<String> {
     None
 }
 
-/// Produces a concise Indonesian NAT warning when a server behind ISP CGNAT or an unmapped router
-/// has no Bedrock UDP relay configured (explaining why Cellular 4G/5G devices hit `Door / InitialConnection-83`).
+/// Produces a concise Indonesian NAT warning ONLY when a server is genuinely behind a strict
+/// port-randomizing Symmetric NAT without Global IPv6 (or an unmapped non-Cone router without IPv6)
+/// and has no explicit Bedrock UDP relay configured.
+///
+/// Endpoint-Independent Cone NAT (including Cone CGNAT like IndiHome FiberHome) and Global IPv6
+/// networks pass Geyser Warden NXS P2P directly (`NXS: IPv4 is available for player connections`),
+/// so they must NOT display a false-positive yellow warning; Warden's live probe will confirm
+/// connectivity or report an actual failure if one occurs.
 pub fn build_bedrock_nat_warning(
     report: &DirectNetworkReport,
     webrtc_port: u16,
@@ -575,22 +660,35 @@ pub fn build_bedrock_nat_warning(
     if !advertised.is_empty() {
         return None;
     }
-    if report.is_cgnat {
-        Some(format!(
-            "ISP CGNAT terdeteksi (IP router berbeda dari IP publik {}). Pemain Java 100% aman, dan Bedrock 1 Wi-Fi lancar, namun HP data seluler 4G/5G dapat terkena error 'Door (InitialConnection-83)' karena port UDP {} tertutup ISP. Aktifkan 1-Klik 'Bedrock CGNAT Booster' di tab Network!",
-            report
-                .stun_public_ip
-                .map(|ip| ip.to_string())
-                .unwrap_or_else(|| "internet".into()),
-            webrtc_port
-        ))
-    } else if !report.webrtc_udp_mapped && report.global_ipv6.is_none() {
-        Some(format!(
-            "Router tidak merespons UPnP/NAT-PMP untuk UDP {}. Pemain 1 Wi-Fi lancar, namun HP data seluler 4G/5G bisa terkena error 'Door'. Aktifkan UPnP/IPv6 di router atau nyalakan 1-Klik 'Bedrock CGNAT Booster' di tab Network.",
-            webrtc_port
-        ))
-    } else {
-        None
+
+    match report.nat_topology {
+        NatTopology::DirectPublic
+        | NatTopology::EndpointIndependentCone
+        | NatTopology::CgnatConeP2p => None,
+        NatTopology::SymmetricOrCgnat => {
+            if report.global_ipv6.is_some() {
+                None
+            } else {
+                Some(format!(
+                    "Strict Symmetric CGNAT terdeteksi (IP router berbeda dari IP publik {} tanpa IPv6). Pemain Java 100% aman dan Bedrock 1 Wi-Fi lancar, namun HP data seluler 4G/5G dapat terkena error 'Door (InitialConnection-83)' pada UDP {}. Aktifkan 1-Klik 'Bedrock CGNAT Booster' di tab Network!",
+                    report
+                        .stun_public_ip
+                        .map(|ip| ip.to_string())
+                        .unwrap_or_else(|| "internet".into()),
+                    webrtc_port
+                ))
+            }
+        }
+        NatTopology::Unknown => {
+            if !report.webrtc_udp_mapped && report.global_ipv6.is_none() {
+                Some(format!(
+                    "Router tidak merespons UPnP/NAT-PMP untuk UDP {}. Pemain 1 Wi-Fi lancar, namun HP data seluler 4G/5G bisa terkena error 'Door'. Aktifkan UPnP/IPv6 di router atau nyalakan 1-Klik 'Bedrock CGNAT Booster' di tab Network.",
+                    webrtc_port
+                ))
+            } else {
+                None
+            }
+        }
     }
 }
 

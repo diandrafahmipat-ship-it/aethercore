@@ -114,6 +114,10 @@ pub struct TunnelStatus {
     pub bedrock_webrtc_port: Option<u16>,
     #[serde(default)]
     pub firewall_warning: Option<String>,
+    #[serde(default)]
+    pub lan_ip: Option<String>,
+    #[serde(default)]
+    pub bedrock_verified: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

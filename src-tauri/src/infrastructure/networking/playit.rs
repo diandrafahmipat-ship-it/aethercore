@@ -340,6 +340,10 @@ where
             crate::infrastructure::networking::upnp::compute_webrtc_port(local_bedrock_port),
         ),
         firewall_warning: None,
+        lan_ip: crate::infrastructure::networking::upnp::detect_local_ipv4()
+            .ok()
+            .map(|ip| ip.to_string()),
+        bedrock_verified: false,
     };
 
     let status = Arc::new(RwLock::new(initial_status.clone()));
@@ -677,7 +681,7 @@ async fn run_playit_claim_flow<F>(
             .json(&ClaimSetupReq {
                 code: claim_code.clone(),
                 agent_type: "assignable",
-                version: "aethercore 1.0.11",
+                version: "aethercore 1.0.12",
             })
             .send()
             .await;
@@ -901,6 +905,8 @@ where
         bedrock_advertised_endpoints: Vec::new(),
         bedrock_webrtc_port: Some(local_webrtc_port),
         firewall_warning: None,
+        lan_ip: None,
+        bedrock_verified: false,
     };
     let status = Arc::new(RwLock::new(dummy_status));
     let (stdin_tx, mut stdin_rx) = mpsc::channel::<String>(32);

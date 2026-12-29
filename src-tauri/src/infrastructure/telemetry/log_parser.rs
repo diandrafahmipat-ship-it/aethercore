@@ -31,6 +31,9 @@ pub enum ParsedLogSignal {
         region: String,
         port: Option<u16>,
     },
+    NetherNetCheckVerified {
+        protocol: String,
+    },
     FatalCrash(String),
 }
 
@@ -52,6 +55,14 @@ fn nethernet_check_warning_regex() -> Option<&'static Regex> {
             r"NXS:\s*IPv[46]\s+(?:assisted|direct)\s+connection check from\s+([A-Za-z0-9._\-]+)\s+failed(?:.*Check UDP port\s+([0-9]{1,5}))?",
         )
         .ok()
+    })
+    .as_ref()
+}
+
+fn nethernet_check_success_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"NXS:\s*(IPv[46])\s+is available for player connections").ok()
     })
     .as_ref()
 }
@@ -257,6 +268,16 @@ pub fn parse_log_signal(
                 .get(2)
                 .and_then(|m| m.as_str().parse::<u16>().ok());
             return Some(ParsedLogSignal::NetherNetCheckWarning { region, port });
+        }
+    }
+
+    if let Some(re) = nethernet_check_success_regex() {
+        if let Some(caps) = re.captures(clean_line) {
+            let protocol = caps
+                .get(1)
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_else(|| "IPv4".to_string());
+            return Some(ParsedLogSignal::NetherNetCheckVerified { protocol });
         }
     }
 

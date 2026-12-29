@@ -228,6 +228,7 @@ fn build_quinn_client_config() -> DomainResult<ClientConfig> {
 /// Active handle for an embedded pure-Rust QUIClime zero-website public tunnel.
 pub struct QuiclimeHandle {
     stop_tx: watch::Sender<bool>,
+    reconnect_tx: watch::Sender<u64>,
     stopped: Arc<AtomicBool>,
     pub latest: Arc<RwLock<QuiclimeUpdate>>,
 }
@@ -236,8 +237,10 @@ impl QuiclimeHandle {
     /// Returns a no-op stopped handle when 0-Relay Direct Public IPv4 is already confirmed active.
     pub fn idle() -> Arc<Self> {
         let (stop_tx, _stop_rx) = watch::channel(true);
+        let (reconnect_tx, _reconnect_rx) = watch::channel(0u64);
         Arc::new(Self {
             stop_tx,
+            reconnect_tx,
             stopped: Arc::new(AtomicBool::new(true)),
             latest: Arc::new(RwLock::new(QuiclimeUpdate {
                 active: false,
@@ -247,6 +250,20 @@ impl QuiclimeHandle {
                 message: "Direct Public IPv4 aktif (0 Relay — QUIC relay tidak diperlukan)".to_string(),
             })),
         })
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// Forces an immediate socket teardown & fresh edge re-benchmark (e.g. after Wi-Fi off/on
+    /// or IP rotation) so the tunnel recovers in ~1–2s without waiting for QUIC idle timeout.
+    pub fn trigger_reconnect(&self) {
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let next = self.reconnect_tx.borrow().wrapping_add(1);
+        let _ = self.reconnect_tx.send(next);
     }
 
     pub async fn stop(&self) {
@@ -261,7 +278,7 @@ impl QuiclimeHandle {
 /// Launches the embedded zero-website QUIClime supervisor for a local Minecraft Java TCP port.
 /// Benchmarks the fastest regional PoP automatically, maintains a persistent QUIC session with
 /// 5s keepalive, bridges each incoming player stream to `127.0.0.1:<local_java_port>` with
-/// `TCP_NODELAY`, and auto-recovers seamlessly if the host network drops.
+/// `TCP_NODELAY`, and auto-recovers seamlessly if the host network drops or changes Wi-Fi.
 pub fn start_quiclime_tunnel<F>(
     http: HttpClient,
     local_java_port: u16,
@@ -271,6 +288,7 @@ where
     F: Fn(QuiclimeUpdate) + Send + Sync + 'static,
 {
     let (stop_tx, stop_rx) = watch::channel(false);
+    let (reconnect_tx, reconnect_rx) = watch::channel(0u64);
     let stopped = Arc::new(AtomicBool::new(false));
     let initial = QuiclimeUpdate {
         active: false,
@@ -290,14 +308,18 @@ where
     tokio::spawn(async move {
         let mut backoff_secs = 2u64;
         let mut rx = stop_rx;
+        let mut rec_rx = reconnect_rx;
 
         loop {
             if stopped_c.load(Ordering::SeqCst) || *rx.borrow() {
                 break;
             }
+            // Mark any pending reconnect epoch as seen before starting a fresh benchmark/session
+            let _ = *rec_rx.borrow_and_update();
 
             let edges = benchmark_fastest_edges(&http).await;
             let mut connected_once = false;
+            let mut reconnect_requested = false;
 
             for edge in edges {
                 if stopped_c.load(Ordering::SeqCst) || *rx.borrow() {
@@ -307,13 +329,19 @@ where
                     &edge,
                     local_java_port,
                     &mut rx,
+                    &mut rec_rx,
                     &stopped_c,
                     &latest_c,
                     &cb_c,
                 )
                 .await
                 {
-                    Ok(was_active) => {
+                    Ok(SessionExit::ReconnectRequested) => {
+                        reconnect_requested = true;
+                        backoff_secs = 1;
+                        break;
+                    }
+                    Ok(SessionExit::Ended { was_active }) => {
                         if was_active {
                             connected_once = true;
                             backoff_secs = 2;
@@ -337,6 +365,10 @@ where
                 break;
             }
 
+            if reconnect_requested {
+                continue;
+            }
+
             let msg = if connected_once {
                 format!("Koneksi QUIC terputus sementara — menyambung ulang dalam {backoff_secs}d...")
             } else {
@@ -353,32 +385,43 @@ where
             cb_c(upd);
 
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {
+                    backoff_secs = (backoff_secs * 2).min(20);
+                }
+                _ = rec_rx.changed() => {
+                    backoff_secs = 1;
+                }
                 _ = rx.changed() => {
                     if *rx.borrow() {
                         break;
                     }
                 }
             }
-            backoff_secs = (backoff_secs * 2).min(20);
         }
     });
 
     Arc::new(QuiclimeHandle {
         stop_tx,
+        reconnect_tx,
         stopped,
         latest,
     })
+}
+
+enum SessionExit {
+    Ended { was_active: bool },
+    ReconnectRequested,
 }
 
 async fn run_single_quiclime_session<F>(
     edge: &EdgeCandidate,
     local_java_port: u16,
     stop_rx: &mut watch::Receiver<bool>,
+    reconnect_rx: &mut watch::Receiver<u64>,
     stopped: &Arc<AtomicBool>,
     latest: &Arc<RwLock<QuiclimeUpdate>>,
     cb: &Arc<F>,
-) -> DomainResult<bool>
+) -> DomainResult<SessionExit>
 where
     F: Fn(QuiclimeUpdate) + Send + Sync + 'static,
 {
@@ -408,9 +451,13 @@ where
             res.map_err(|_| DomainError::Network(format!("QUIC handshake timeout to {}", edge.host)))?
                .map_err(|e| DomainError::Network(format!("QUIC handshake failed: {e}")))?
         }
+        _ = reconnect_rx.changed() => {
+            endpoint.close(VarInt::from_u32(0), b"wifi-rebind");
+            return Ok(SessionExit::ReconnectRequested);
+        }
         _ = stop_rx.changed() => {
             endpoint.close(VarInt::from_u32(0), b"stopped");
-            return Ok(false);
+            return Ok(SessionExit::Ended { was_active: false });
         }
     };
 
@@ -488,6 +535,7 @@ where
     let mut rtt_tick = tokio::time::interval(Duration::from_secs(15));
     rtt_tick.tick().await;
 
+    let mut reconnect_triggered = false;
     loop {
         if stopped.load(Ordering::SeqCst) || *stop_rx.borrow() {
             break;
@@ -521,6 +569,10 @@ where
                 *latest.write().await = upd.clone();
                 cb(upd);
             }
+            _ = reconnect_rx.changed() => {
+                reconnect_triggered = true;
+                break;
+            }
             _ = stop_rx.changed() => {
                 if *stop_rx.borrow() {
                     break;
@@ -530,9 +582,20 @@ where
     }
 
     ctrl_drain.abort();
-    conn.close(VarInt::from_u32(0), b"aethercore-shutdown");
+    conn.close(
+        VarInt::from_u32(0),
+        if reconnect_triggered {
+            b"aethercore-wifi-rebind"
+        } else {
+            b"aethercore-shutdown"
+        },
+    );
     endpoint.close(VarInt::from_u32(0), b"aethercore-shutdown");
-    Ok(true)
+    if reconnect_triggered {
+        Ok(SessionExit::ReconnectRequested)
+    } else {
+        Ok(SessionExit::Ended { was_active: true })
+    }
 }
 
 /// Proxies one incoming remote Minecraft player QUIC stream to `127.0.0.1:<local_java_port>`
